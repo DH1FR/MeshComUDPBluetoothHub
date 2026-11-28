@@ -81,6 +81,7 @@ HELP_LINES = [
     "--gps on|off     GPS on / off",
     "--sendpos        send position now",
     "--display on|off node display on / off",
+    "--msgwake on|off a received message turns on a switched-off display (newer firmware); off: stays dark, messages are stored",
     "--track on|off   TRACK mode (SmartBeaconing, position to MeshCom every 5 min)",
     "--reboot         restart the node (Bluetooth drops, the hub reconnects)",
     "--btcode NNNNNN  set BLE PIN (0 = off)",
@@ -550,7 +551,8 @@ class Hub:
                        f"  TX {sn.get('TXP')} dBm  UTC{sn.get('UTCOF', 0):+g}")
             out.append(f"[hub] Gateway {'on' if sn.get('GW') else 'off'}  Mesh {'on' if sn.get('MSH') else 'off'}"
                        f"  GPS {'on' if sn.get('GPS') else 'off'}  Track {'on' if sn.get('TRACK') else 'off'}"
-                       f"  Display {'off' if sn.get('DISP') else 'on'}")
+                       f"  Display {'off' if sn.get('DISP') else 'on'}"
+                       + (f"  Message wake {'on' if sn1.get('MWAKE') else 'off'}" if sn1 and "MWAKE" in sn1 else ""))
         if sn1:
             out.append(f"[hub] Max hop {sn1.get('MHOP')}  MTU {sn1.get('MTU')}  Via {'on' if sn1.get('VIA') else 'off'}"
                        f"  TZ {sn1.get('TZ') or '-'}")
@@ -577,13 +579,22 @@ class Hub:
             return None
         if name == "display":
             return not sn.get("DISP")        # DISP = bDisplayOff
+        if name == "msgwake":
+            # newer firmware only (SN1 frame, key MWAKE); absent key = not supported
+            sn1 = self.status.get("SN1") or {}
+            return bool(sn1["MWAKE"]) if "MWAKE" in sn1 else None
         return bool(sn.get({"gps": "GPS", "track": "TRACK"}[name]))
+
+    def has_msgwake(self):
+        sn1 = self.status.get("SN1")
+        return bool(sn1) and "MWAKE" in sn1 and bool(self.client and self.client.is_connected)
 
     async def refresh_after_switch(self, sent):
         """The node pushes its settings after a switch command; if that does not arrive, ask for them."""
         await asyncio.sleep(1.5)
-        ts = self.status_ts.get("SN")
-        if (ts is None or ts < sent) and self.client and self.client.is_connected:
+        # SN and SN1 both count: --msgwake / --via answer with the settings frames only, no text echo
+        ts = max(self.status_ts.get("SN", 0), self.status_ts.get("SN1", 0))
+        if ts < sent and self.client and self.client.is_connected:
             await self.send(text_frame("--info"))
 
     async def refresh_status(self):
@@ -629,7 +640,7 @@ class Hub:
         emit("CMD", f"> {text}")
         await self.send(text_frame(text))
         if text.strip().lower() in ("--gps on", "--gps off", "--track on", "--track off",
-                                    "--display on", "--display off"):
+                                    "--display on", "--display off", "--msgwake on", "--msgwake off"):
             asyncio.ensure_future(self.refresh_after_switch(time.monotonic()))
 
     # ---- NET console emulation (WebDesk "NET Console", firmware net_console.cpp) ----
@@ -1025,27 +1036,81 @@ def run_gui(hub: "Hub", cfg: dict):
         st = hub.switch_state(name)
         run_cmd(f"--{name} {'off' if st else 'on'}")     # unknown state -> switch on
 
-    for name, label in (("gps", "GPS"), ("track", "Track"), ("display", "Display")):
-        b = tk.Button(cmdbar, text=f"{label}: ?", width=11, relief="raised", command=lambda n=name: toggle(n))
-        b.pack(side="left", padx=2)
+    # the switches sit in the status bar (right side, left of the satellite bars); packed from the
+    # right, so GPS ends up leftmost
+    sw_font = ("Segoe UI", -11)
+    for name, label in (("display", "Display"), ("track", "Track"), ("gps", "GPS")):
+        b = tk.Button(status_frame, text=f"{label}: ?", width=10, relief="raised", font=sw_font,
+                      bd=1, padx=2, pady=0, command=lambda n=name: toggle(n))
+        b.pack(side="right", padx=2)
         toggles[name] = (b, label, "unset")
+
+    # "Message wake": only for firmware that reports MSGWAKE; hidden otherwise, dimmed (not blocked)
+    # while the display is on, because the setting has no effect then
+    wake_b = tk.Button(status_frame, text="Wake: ?", width=10, relief="raised", font=sw_font,
+                       bd=1, padx=2, pady=0, command=lambda: toggle("msgwake"))
+    toggles["msgwake"] = (wake_b, "Wake", "unset")
+    wake_tip = ("A received message turns on a display that is switched off.\n"
+                "Off: the display stays dark, messages are stored and can be read with the button.")
+    tip = {"w": None}
+
+    def tip_show(_e=None):
+        tip_hide()
+        t = tk.Toplevel(root)
+        t.wm_overrideredirect(True)
+        t.wm_geometry(f"+{max(0, wake_b.winfo_rootx() - 260)}+{wake_b.winfo_rooty() - 48}")
+        tk.Label(t, text=wake_tip, justify="left", bg="#ffffe0", relief="solid", bd=1, padx=4, pady=2).pack()
+        tip["w"] = t
+
+    def tip_hide(_e=None):
+        if tip["w"] is not None:
+            tip["w"].destroy()
+            tip["w"] = None
+
+    wake_b.bind("<Enter>", tip_show)
+    wake_b.bind("<Leave>", tip_hide)
 
     def update_toggles():
         for name, (b, label, shown) in list(toggles.items()):
             st = hub.switch_state(name)
-            if st == shown:
+            dim = False
+            if name == "msgwake":
+                if not hub.has_msgwake():
+                    if shown != "hidden":
+                        b.pack_forget()
+                        toggles[name] = (b, label, "hidden")
+                    continue
+                dim = hub.switch_state("display") is True       # display on: no effect
+                if shown == "hidden":
+                    b.pack(side="right", padx=2, before=toggles["display"][0])
+                    shown = "unset"
+            key = (st, dim)
+            if key == shown:
                 continue
-            toggles[name] = (b, label, st)
+            toggles[name] = (b, label, key)
             if st is None:
                 b.config(text=f"{label}: ?", bg=default_bg, fg="black", activebackground=default_bg)
             elif st:
-                b.config(text=f"{label}: ON", bg="#2e9e46", fg="white", activebackground="#2e9e46")
+                b.config(text=f"{label}: ON", bg="#a9d6b3" if dim else "#2e9e46",
+                         fg="#555555" if dim else "white", activebackground="#2e9e46")
             else:
-                b.config(text=f"{label}: off", bg="#d0d0d0", fg="black", activebackground="#d0d0d0")
+                b.config(text=f"{label}: off", bg="#e8e8e8" if dim else "#d0d0d0",
+                         fg="#888888" if dim else "black", activebackground="#d0d0d0")
 
     for label, c in (("Send position", "--sendpos"), ("Info", "--info")):
         ttk.Button(cmdbar, text=label, command=lambda c=c: run_cmd(c)).pack(side="left", padx=2)
     ttk.Button(cmdbar, text="Reboot", command=do_reboot).pack(side="left", padx=2)
+
+    def run_cmds(cmds):
+        async def seq():
+            for c in cmds:
+                await hub.command(c)
+                await asyncio.sleep(0.6)       # the node handles one console command at a time
+        if hub.loop is not None:
+            asyncio.run_coroutine_threadsafe(seq(), hub.loop)
+
+    ttk.Button(cmdbar, text="Settings...",
+               command=lambda: open_settings(root, hub, cfg, run_cmds)).pack(side="left", padx=2)
 
     scan_btn.config(command=do_scan)
     conn_btn.config(command=do_connect)
@@ -1123,6 +1188,358 @@ def run_gui(hub: "Hub", cfg: dict):
     if cfg.get("address") and cfg.get("autoconnect", True):
         root.after(900, do_connect)         # reconnect to last node
     root.mainloop()
+
+
+# ---- node settings dialog + XML import/export -------------------------------------------------------------
+# One row per setting: (section, key, label, kind, source in the node's BLE status frames, console command).
+# The command is sent to the node as "--cmd value"; a bool is sent as on/off. Settings are only sent when
+# they differ from what the node reports, and an empty field is never sent.
+NODE_FIELDS = [
+    ("Identity", "call", "Callsign", "call", ("I", "CALL"), "--setcall"),
+    ("Identity", "name", "Name", "text", ("SA", "NAME"), "--setname"),
+    ("Identity", "atxt", "APRS comment", "text", ("SA", "ATXT"), "--atxt"),
+    ("Identity", "symid", "APRS symbol table", "char", ("SA", "SYMID"), "--symid"),
+    ("Identity", "symcd", "APRS symbol code", "char", ("SA", "SYMCD"), "--symcd"),
+    ("Identity", "groups", "Groups (a;b;c, max 6)", "groups", None, "--setgrc"),
+    ("Position", "lat", "Latitude (deg)", "lat", ("G", "LAT"), "--setlat"),
+    ("Position", "lon", "Longitude (deg)", "lon", ("G", "LON"), "--setlon"),
+    ("Position", "alt", "Altitude (m)", "int", ("G", "ALT"), "--setalt"),
+    ("Radio / mesh", "txpower", "TX power (dBm)", "txp", ("SN", "TXP"), "--txpower"),
+    ("Radio / mesh", "utcoff", "UTC offset (h)", "float", ("SN", "UTCOF"), "--utcoff"),
+    ("Radio / mesh", "maxhop", "Max hop", "hop", ("SN1", "MHOP"), "--maxhop"),
+    ("Radio / mesh", "gateway", "Gateway", "bool", ("SN", "GW"), "--gateway"),
+    ("Radio / mesh", "mesh", "Mesh", "bool", ("SN", "MSH"), "--mesh"),
+    ("Radio / mesh", "via", "Via", "bool", ("SN1", "VIA"), "--via"),
+    ("Switches", "gps", "GPS", "bool", ("SN", "GPS"), "--gps"),
+    ("Switches", "track", "Track", "bool", ("SN", "TRACK"), "--track"),
+    ("Switches", "display", "Display", "bool", None, "--display"),
+    ("Switches", "msgwake", "Message wake (newer firmware)", "bool", ("SN1", "MWAKE"), "--msgwake"),
+]
+# hub-side settings (hub_config.json), not sent to the node: key, label, kind, config key
+HUB_FIELDS = [
+    ("pin", "BLE PIN", "int", "pin"),
+    ("udp_port", "Hub UDP port", "port", "udp_port"),
+    ("peer", "WebDesk (IP:port)", "peer", "peer"),
+    ("console_host", "NET console host", "text", "console_host"),
+    ("console_port", "NET console port (0 = off)", "port0", "console_port"),
+]
+CONFIG_TAG = "meshcom-node-config"
+# APRS symbols to pick from (the field also accepts any single character typed by hand)
+APRS_TABLES = ["/ - Primary table", "\\ - Alternate table"]
+APRS_SYMBOLS = {
+    "/": [("#", "Digipeater"), ("&", "Gateway"), ("-", "House / QTH"), (">", "Car"), ("[", "Person / hiker"),
+          ("<", "Motorcycle"), ("b", "Bicycle"), ("k", "Truck"), ("u", "Bus"), ("v", "Van"), ("j", "Jeep"),
+          ("R", "Recreational vehicle"), ("Y", "Yacht"), ("s", "Ship"), ("a", "Ambulance"), ("f", "Fire truck"),
+          ("'", "Small aircraft"), ("^", "Large aircraft"), ("X", "Helicopter"), ("O", "Balloon"),
+          ("_", "Weather station"), ("r", "Antenna"), ("y", "Yagi at QTH"), ("`", "Dish antenna"),
+          ("n", "Node"), ("I", "TCP/IP station"), ("?", "Server / file server"), ("$", "Phone"),
+          ("h", "Hospital"), ("P", "Police"), (":", "Fire"), ("K", "School"), ("H", "Hotel"),
+          (";", "Campground"), ("=", "Railroad engine"), ("e", "Horse"), ("g", "Glider"), ("/", "Red dot")],
+    "\\": [("#", "Digipeater (green star)"), ("&", "Gateway (diamond)"), ("-", "House (HF)"), (">", "Car (overlay)"),
+            ("_", "Weather station (blue)"), ("n", "Node (blue)"), ("r", "Repeater tower"),
+            ("a", "ARES / RACES"), ("0", "Circle (overlay)"), ("W", "Weather service site"),
+            ("y", "House with yagi"), ("I", "TCP/IP (overlay)"), ("I", "Igate"), ("^", "Aircraft (overlay)"),
+            ("s", "Ship (overlay)"), ("k", "Truck (overlay)"), ("u", "Bus (overlay)"), ("h", "Ham store"),
+            ("m", "Mic-E repeater"), ("$", "Bank / ATM"), ("'", "Crash site"), ("!", "Emergency")],
+}
+
+
+def _num(text):
+    return float(str(text).strip().replace(",", "."))
+
+
+def check_value(kind, text):
+    """Return the cleaned value as a string, or raise ValueError(message)."""
+    t = str(text).strip()
+    if kind == "bool":
+        if t.lower() not in ("on", "off"):
+            raise ValueError("on or off")
+        return t.lower()
+    if kind == "call":
+        if not re.fullmatch(r"[A-Za-z0-9/]{3,10}(-\d{1,2})?", t):
+            raise ValueError("callsign like DH1FR-4")
+        return t.upper()
+    if kind == "char":
+        if len(t) > 2 and t[1:3] == " -":      # "c - description" picked from the list
+            t = t[0]
+        if len(t) != 1:
+            raise ValueError("a single character")
+        return t
+    if kind == "groups":
+        if not re.fullmatch(r"\d{1,5}(;\d{1,5}){0,5}", t):
+            raise ValueError("numbers separated by ';', e.g. 262;20")
+        return t
+    if kind == "text":
+        if t.startswith("--") or "\n" in t:
+            raise ValueError("plain text, not starting with '--'")
+        return t
+    if kind == "peer":
+        import ipaddress
+        host, _, port = t.rpartition(":")
+        ipaddress.IPv4Address(host)
+        if not 1 <= int(port) <= 65535:
+            raise ValueError("port 1-65535")
+        return t
+    n = _num(t)
+    lo, hi = {"lat": (-90, 90), "lon": (-180, 180), "txp": (0, 30), "hop": (1, 15), "float": (-14, 14),
+              "int": (-1000, 1000000), "port": (1, 65535), "port0": (0, 65535)}[kind]
+    if not lo <= n <= hi:
+        raise ValueError(f"{lo} to {hi}")
+    if kind in ("lat", "lon", "float"):
+        return f"{n:g}" if kind == "float" else f"{n:.6f}".rstrip("0").rstrip(".")
+    return str(int(n))
+
+
+def node_values(hub) -> dict:
+    """Current node settings (key -> text) as far as the BLE status frames report them."""
+    out = {}
+    st = hub.status
+    for _sec, key, _lbl, kind, src, _cmd in NODE_FIELDS:
+        if key == "groups":
+            i = st.get("I") or {}
+            g = [str(i.get("GCB%d" % n)) for n in range(6) if i.get("GCB%d" % n)]
+            if g:
+                out[key] = ";".join(g)
+        elif key == "display":
+            if st.get("SN") is not None and "DISP" in st["SN"]:
+                out[key] = "off" if st["SN"]["DISP"] else "on"
+        elif src and src[1] in (st.get(src[0]) or {}):
+            v = st[src[0]][src[1]]
+            if kind == "bool":
+                v = "on" if v else "off"
+            elif kind == "float":
+                v = f"{float(v):g}"
+            if v not in (None, ""):
+                try:
+                    v = check_value(kind, v)
+                except (ValueError, TypeError):
+                    v = str(v)
+                out[key] = v
+    return out
+
+
+def settings_to_xml(node: dict, hubcfg: dict) -> str:
+    import xml.etree.ElementTree as ET
+    root = ET.Element(CONFIG_TAG, version="1")
+    n = ET.SubElement(root, "node")
+    for _sec, key, *_ in NODE_FIELDS:
+        if node.get(key, "") != "":
+            ET.SubElement(n, key).text = node[key]
+    h = ET.SubElement(root, "hub")
+    for key, *_ in HUB_FIELDS:
+        if hubcfg.get(key, "") != "":
+            ET.SubElement(h, key).text = hubcfg[key]
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def settings_from_xml(text: str):
+    """Parse an exported file -> (node dict, hub dict). Unknown tags are ignored, bad values raise ValueError."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(text.encode("utf-8") if text.lstrip().startswith("<?xml") else text)
+    except ET.ParseError as e:
+        raise ValueError(f"not valid XML: {e}")
+    if root.tag != CONFIG_TAG:
+        raise ValueError(f"not a MeshCom node config (root <{root.tag}>)")
+    node, hubd = {}, {}
+    for sec, tab, spec in (("node", node, {k: kind for _s, k, _l, kind, *_ in NODE_FIELDS}),
+                           ("hub", hubd, {k: kind for k, _l, kind, _c in HUB_FIELDS})):
+        el = root.find(sec)
+        for ch in (el if el is not None else []):
+            if ch.tag in spec and (ch.text or "").strip():
+                try:
+                    tab[ch.tag] = check_value(spec[ch.tag], ch.text)
+                except (ValueError, TypeError) as e:
+                    raise ValueError(f"<{ch.tag}>: {e}")
+    return node, hubd
+
+
+def plan_commands(values: dict, current: dict):
+    """Console commands for every non-empty value that differs from the node's current one."""
+    cmds = []
+    for _sec, key, _lbl, kind, _src, cmd in NODE_FIELDS:
+        v = values.get(key, "")
+        if v == "" or v == current.get(key):
+            continue
+        cmds.append(f"{cmd} {v}")
+    return cmds
+
+
+def open_settings(root, hub, cfg: dict, run_cmds):
+    """Modal-less dialog with all node + hub settings; run_cmds(list_of_commands) sends them to the node."""
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+
+    win = tk.Toplevel(root)
+    win.title("Node settings")
+    win.transient(root)
+    vars_, widgets = {}, {}
+    cols = ttk.Frame(win, padding=8)
+    cols.pack(fill="both", expand=True)
+    frames, row = {}, {}
+    secs = []
+    for sec, *_ in NODE_FIELDS:
+        if sec not in secs:
+            secs.append(sec)
+    order = secs + ["Hub"]
+
+    def frame(sec):
+        if sec not in frames:
+            i = order.index(sec)
+            f = ttk.LabelFrame(cols, text=sec, padding=6)
+            f.grid(row=i // 2, column=i % 2, sticky="nsew", padx=4, pady=4)
+            frames[sec] = f
+            row[sec] = 0
+        return frames[sec]
+
+    def add(sec, key, label, kind):
+        f = frame(sec)
+        ttk.Label(f, text=label).grid(row=row[sec], column=0, sticky="w", padx=(0, 8), pady=1)
+        v = tk.StringVar()
+        if kind == "bool":
+            w = ttk.Combobox(f, textvariable=v, values=("", "on", "off"), width=8, state="readonly")
+        elif kind == "char" and key == "symid":
+            w = ttk.Combobox(f, textvariable=v, values=APRS_TABLES, width=24)
+        elif kind == "char":
+            w = ttk.Combobox(f, textvariable=v, width=34)      # list depends on the table, see fill_symbols
+        else:
+            w = ttk.Entry(f, textvariable=v, width=26)
+        w.grid(row=row[sec], column=1, sticky="w", pady=1)
+        row[sec] += 1
+        vars_[(sec == "Hub", key)] = v
+        widgets[(sec == "Hub", key)] = (w, kind, label)
+
+    for sec, key, label, kind, *_ in NODE_FIELDS:
+        add(sec, key, label, kind)
+    for key, label, kind, _c in HUB_FIELDS:
+        add("Hub", key, label, kind)
+
+    def fill_symbols(*_):
+        table = vars_[(False, "symid")].get().strip()[:1]
+        lst = APRS_SYMBOLS.get(table if table in APRS_SYMBOLS else "/")
+        widgets[(False, "symcd")][0]["values"] = [f"{c} - {d}" for c, d in lst]
+
+    vars_[(False, "symid")].trace_add("write", fill_symbols)
+
+    note = ttk.Label(win, foreground="#666666", justify="left", wraplength=640,
+                     text="Empty fields and fields equal to the node's value are not sent. Commands follow the "
+                          "MeshCom firmware's console; a node that does not know one ignores it. Hub settings are "
+                          "saved in hub_config.json (the NET console needs a restart). Console password and the "
+                          "BLE PIN of the node itself are not part of the file.")
+    note.pack(fill="x", padx=12)
+    bar = ttk.Frame(win, padding=8)
+    bar.pack(fill="x")
+
+    def put(node, hubd):
+        for (is_hub, key), v in vars_.items():
+            src = hubd if is_hub else node
+            if key in src:
+                v.set(src[key])
+        # show the picked symbol with its description
+        for key, lst in (("symid", {t[0]: t for t in APRS_TABLES}),):
+            v = vars_[(False, key)]
+            if v.get() in lst:
+                v.set(lst[v.get()])
+        fill_symbols()
+        sc = vars_[(False, "symcd")]
+        d = dict(APRS_SYMBOLS.get(vars_[(False, "symid")].get()[:1], APRS_SYMBOLS["/"]))
+        if sc.get() in d:
+            sc.set(f"{sc.get()} - {d[sc.get()]}")
+
+    def hub_now():
+        return {"pin": str(hub.pin), "udp_port": str(hub.args.udp_port),
+                "peer": cfg.get("peer", ""), "console_host": str(hub.args.console_host),
+                "console_port": str(hub.args.console_port)}
+
+    def collect():
+        """Validated values from the form -> (node, hub); shows the first error and returns None."""
+        out = ({}, {})
+        for (is_hub, key), v in vars_.items():
+            w, kind, label = widgets[(is_hub, key)]
+            if not v.get().strip():
+                continue
+            try:
+                out[is_hub][key] = check_value(kind, v.get())
+            except (ValueError, TypeError) as e:
+                messagebox.showerror("Node settings", f"{label}: {e}", parent=win)
+                w.focus_set()
+                return None
+        return out
+
+    def read_node():
+        cur = node_values(hub)
+        if not cur:
+            messagebox.showinfo("Node settings", "No node data yet - connect to a node first.", parent=win)
+        put(cur, hub_now())
+
+    def apply():
+        got = collect()
+        if got is None:
+            return
+        node, hubd = got
+        cmds = plan_commands(node, node_values(hub))
+        changed_hub = {k: v for k, v in hubd.items() if v != hub_now().get(k)}
+        if not cmds and not changed_hub:
+            messagebox.showinfo("Node settings", "Nothing to change.", parent=win)
+            return
+        if cmds and not (hub.client and hub.client.is_connected):
+            messagebox.showerror("Node settings", "Not connected - node settings cannot be sent.", parent=win)
+            return
+        lines = ["Node: " + c for c in cmds] + [f"Hub: {k} = {v}" for k, v in changed_hub.items()]
+        if not messagebox.askokcancel("Apply settings", "\n".join(lines), parent=win):
+            return
+        apply_hub(changed_hub)
+        if cmds:
+            run_cmds(cmds + ["--info"])
+
+    def apply_hub(ch):
+        if "pin" in ch:
+            hub.pin = int(ch["pin"])
+            cfg["pin"] = hub.pin
+        if "peer" in ch:
+            h, p = ch["peer"].rsplit(":", 1)
+            hub.set_peer((h, int(p)))
+        if "udp_port" in ch and hub.loop is not None:
+            asyncio.run_coroutine_threadsafe(hub.rebind_udp(int(ch["udp_port"])), hub.loop)
+        for k in ("console_host", "console_port"):
+            if k in ch:
+                cfg[k] = int(ch[k]) if k == "console_port" else ch[k]
+        save_config(cfg)
+
+    def export_xml():
+        got = collect()
+        if got is None:
+            return
+        path = filedialog.asksaveasfilename(parent=win, defaultextension=".xml", initialfile="node-config.xml",
+                                            filetypes=[("XML", "*.xml"), ("All files", "*.*")])
+        if path:
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(settings_to_xml(*got))
+                emit("SYS", f"settings saved to {path}")
+            except OSError as e:
+                messagebox.showerror("Node settings", str(e), parent=win)
+
+    def import_xml():
+        path = filedialog.askopenfilename(parent=win, filetypes=[("XML", "*.xml"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                node, hubd = settings_from_xml(f.read())
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Import", str(e), parent=win)
+            return
+        put(node, hubd)
+        emit("SYS", f"settings loaded from {path} - check them, then press Apply")
+
+    for text, cmd in (("Read from node", read_node), ("Import XML...", import_xml), ("Export XML...", export_xml)):
+        ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=2)
+    ttk.Button(bar, text="Close", command=win.destroy).pack(side="right", padx=2)
+    ttk.Button(bar, text="Apply", command=apply).pack(side="right", padx=2)
+    put(node_values(hub), hub_now())
+    fill_symbols()
 
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hub_config.json")

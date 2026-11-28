@@ -57,6 +57,7 @@ Node nicht ins eigene Netz soll. Hinweise:
 - Optionales Monitor-Fenster (`--gui`): Node aus einer Liste der Nodes in der Nähe wählen, Live-Anzeige von
   Nachrichten, Positionen, Quittungen und MHeard, Befehlszeile, Schalter für *GPS*, *Track* und *Display*, die den Zustand des Nodes zeigen (grün = an, grau = aus,
   ? = unbekannt) und per Klick umschalten, dazu *Position senden*, *Info* und *Reboot* (fragt vorher nach)
+- Einstellungsdialog (Button `Settings...`): Rufzeichen, Name, APRS-Kommentar/-Symbol, Gruppen, Position, Sendeleistung, UTC-Offset, Max-Hop, Gateway/Mesh/Via und die Schalter GPS/Track/Display/Message-Wake sowie die Hub-Ports bearbeiten, vom Node lesen, nur Änderungen senden und alles als XML (`meshcom-node-config`) importieren/exportieren. Das Konsolen-Passwort wird nie exportiert.
 - Statusleiste: Batteriesymbol mit Füllstand, GPS-Status, Satelliten (Balkenanzeige), eigene Position und Sensorwerte
 - Die eigene Position und, falls der Node Sensoren hat, seine eigene Telemetrie gehen an WebDesk (`src_type: "node"`)
 - Beide UDP-Ports sind im Fenster sichtbar und ohne Neustart änderbar: **UDP port** (Port, auf dem der Hub
