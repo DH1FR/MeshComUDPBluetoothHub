@@ -638,7 +638,7 @@ class Hub:
             emit("SYS", "not connected - command not sent")
             return
         # never write passwords to the log / NET console
-        emit("CMD", "> " + re.sub(r"^(--(?:setpwd|webpwd))\s+.*", r"\1 ********", text, flags=re.I))
+        emit("CMD", "> " + re.sub(r"^(--(?:setpwd|webpwd|passwd))\s+.*", r"\1 ********", text, flags=re.I))
         await self.send(text_frame(text))
         if text.strip().lower() in ("--gps on", "--gps off", "--track on", "--track off",
                                     "--display on", "--display off", "--msgwake on", "--msgwake off"):
@@ -772,27 +772,49 @@ class Hub:
                 await asyncio.sleep(0.3)
                 continue
             self.set_state("connecting")
+            client = None
             try:
-                async with BleakClient(addr) as client:
-                    emit("SYS", "BLE connected")
-                    self.set_state("connected")
-                    self.client = client
-                    await client.start_notify(NUS_TX, self.on_notify)
-                    await self.send(hello_frame(self.pin))
-                    await asyncio.sleep(0.3)
-                    await self.send(time_frame())
-                    self.status.clear()
-                    self.status_ts.clear()
-                    refresher = asyncio.ensure_future(self.refresh_status())
-                    try:
-                        while client.is_connected and self.target == addr:
-                            await asyncio.sleep(0.5)
-                    finally:
-                        refresher.cancel()
+                # Scan for the node first: this refreshes Windows' device cache (a plain connect to a stale
+                # address often fails) and waits until the node advertises again after a disconnect.
+                dev = await self.guarded(addr, BleakScanner.find_device_by_address(addr, timeout=10.0))
+                if self.target == addr:
+                    if dev is None:
+                        emit("SYS", "Node not seen - out of range, or still connected to the phone app?")
+                    else:
+                        client = BleakClient(dev, timeout=20.0)
+
+                        async def go():
+                            await client.connect()
+                            return True
+
+                        if await self.guarded(addr, go()):
+                            emit("SYS", "BLE connected")
+                            self.set_state("connected")
+                            self.client = client
+                            await client.start_notify(NUS_TX, self.on_notify)
+                            await self.send(hello_frame(self.pin))
+                            await asyncio.sleep(0.3)
+                            await self.send(time_frame())
+                            self.status.clear()
+                            self.status_ts.clear()
+                            refresher = asyncio.ensure_future(self.refresh_status())
+                            try:
+                                while client.is_connected and self.target == addr:
+                                    await asyncio.sleep(0.5)
+                            finally:
+                                refresher.cancel()
             except Exception as e:  # reconnect loop
                 emit("SYS", f"BLE {e!r}")
-            self.client = None
-            if self.target == addr:  # lost, not user-initiated: retry
+            finally:
+                self.client = None
+                if client is not None:
+                    try:
+                        await asyncio.wait_for(client.disconnect(), 5)
+                    except Exception:
+                        pass
+                self.status.clear()          # do not show the old node's data for the next one
+                self.status_ts.clear()
+            if self.target == addr:  # lost or not reachable, not user-initiated: retry
                 self.set_state("retry in 5 s")
                 for _ in range(10):
                     if self.target != addr:
@@ -800,6 +822,22 @@ class Hub:
                     await asyncio.sleep(0.5)
             else:
                 emit("SYS", "BLE disconnected")
+                await asyncio.sleep(2)   # give the node time to release the link before the next connect
+
+    async def guarded(self, addr, coro):
+        """Run coro, but give up (and return None) as soon as the user picks another target, so a
+        stuck connect attempt never blocks Disconnect / switching to another node."""
+        task = asyncio.ensure_future(coro)
+        while not task.done():
+            if self.target != addr:
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                return None
+            await asyncio.sleep(0.2)
+        return task.result()
 
 
 COLORS = {"CMD": "#00838f", "POS": "#c2185b", "MSG": "#0a7d28", "ACK": "#0b5cad", "MH": "#666666", "UDP": "#8a4fb3",
@@ -1224,6 +1262,9 @@ NODE_FIELDS = [
     ("WiFi", "ownms", "Subnet mask", "ip", None, "--ownms"),
     ("WiFi", "extudp", "Ext. UDP", "bool", None, "--extudp"),
     ("WiFi", "extudpip", "Ext. UDP target IP (hub PC)", "ip", None, "--extudpip"),
+    ("WiFi", "passwd", "Node password (--passwd)", "secret", None, "--passwd"),
+    ("WiFi", "webserver", "Web server", "bool", None, "--webserver"),
+    ("WiFi", "webpwd", "Web server password", "secret", None, "--webpwd"),
 ]
 # hub-side settings (hub_config.json), not sent to the node: key, label, kind, config key
 HUB_FIELDS = [
@@ -1287,6 +1328,10 @@ def check_value(kind, text):
         if not 8 <= len(t) <= 63 or "\n" in t:
             raise ValueError("8 to 63 characters")
         return t
+    if kind == "secret":
+        if not 1 <= len(t) <= 63 or "\n" in t or t.startswith("--"):
+            raise ValueError("1 to 63 characters")
+        return t
     if kind == "ip":
         import ipaddress
         try:
@@ -1347,7 +1392,7 @@ def settings_to_xml(node: dict, hubcfg: dict) -> str:
     root = ET.Element(CONFIG_TAG, version="1")
     n = ET.SubElement(root, "node")
     for _sec, key, _lbl, kind, *_ in NODE_FIELDS:
-        if node.get(key, "") != "" and kind != "pwd":        # passwords stay out of the file
+        if node.get(key, "") != "" and kind not in ("pwd", "secret"):        # passwords stay out of the file
             ET.SubElement(n, key).text = node[key]
     h = ET.SubElement(root, "hub")
     for key, *_ in HUB_FIELDS:
@@ -1371,7 +1416,7 @@ def settings_from_xml(text: str):
                            ("hub", hubd, {k: kind for k, _l, kind, _c in HUB_FIELDS})):
         el = root.find(sec)
         for ch in (el if el is not None else []):
-            if ch.tag in spec and spec[ch.tag] != "pwd" and (ch.text or "").strip():
+            if ch.tag in spec and spec[ch.tag] not in ("pwd", "secret") and (ch.text or "").strip():
                 try:
                     tab[ch.tag] = check_value(spec[ch.tag], ch.text)
                 except (ValueError, TypeError) as e:
@@ -1427,7 +1472,7 @@ def open_settings(root, hub, cfg: dict, run_cmds):
             w = ttk.Combobox(f, textvariable=v, values=APRS_TABLES, width=24)
         elif kind == "char":
             w = ttk.Combobox(f, textvariable=v, width=34)      # list depends on the table, see fill_symbols
-        elif kind == "pwd":
+        elif kind in ("pwd", "secret"):
             w = ttk.Entry(f, textvariable=v, width=26, show="*")
         else:
             w = ttk.Entry(f, textvariable=v, width=26)
@@ -1514,11 +1559,11 @@ def open_settings(root, hub, cfg: dict, run_cmds):
             messagebox.showerror("Node settings", "Not connected - node settings cannot be sent.", parent=win)
             return
         kinds = {c: k for _s, _key, _l, k, _src, c in NODE_FIELDS}
-        shown = [c.split(" ", 1)[0] + (" ********" if kinds.get(c.split(" ", 1)[0]) == "pwd" else " " + c.split(" ", 1)[1])
+        shown = [c.split(" ", 1)[0] + (" ********" if kinds.get(c.split(" ", 1)[0]) in ("pwd", "secret") else " " + c.split(" ", 1)[1])
                  for c in cmds]
         lines = ["Node: " + c for c in shown] + [f"Hub: {k} = {v}" for k, v in changed_hub.items()]
         if any(c.split(" ", 1)[0] in ("--setssid", "--setpwd", "--ownip", "--owngw", "--ownms", "--extudp",
-                                      "--extudpip") for c in cmds):
+                                      "--extudpip", "--webserver", "--webpwd") for c in cmds):
             lines.append("\nWiFi settings take effect after a node reboot (Reboot button).")
         if not messagebox.askokcancel("Apply settings", "\n".join(lines), parent=win):
             return
@@ -1544,7 +1589,10 @@ def open_settings(root, hub, cfg: dict, run_cmds):
         got = collect()
         if got is None:
             return
-        path = filedialog.asksaveasfilename(parent=win, defaultextension=".xml", initialfile="node-config.xml",
+        call = got[0].get("call") or node_values(hub).get("call") or ""
+        call = re.sub(r"[^A-Za-z0-9_-]", "_", call)          # callsign, e.g. DH1FR-4; "/" is not allowed in file names
+        path = filedialog.asksaveasfilename(parent=win, defaultextension=".xml",
+                                            initialfile=f"node-config-{call}.xml" if call else "node-config.xml",
                                             filetypes=[("XML", "*.xml"), ("All files", "*.*")])
         if path:
             try:
