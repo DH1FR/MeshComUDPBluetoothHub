@@ -637,7 +637,8 @@ class Hub:
         if not (self.client and self.client.is_connected):
             emit("SYS", "not connected - command not sent")
             return
-        emit("CMD", f"> {text}")
+        # never write passwords to the log / NET console
+        emit("CMD", "> " + re.sub(r"^(--(?:setpwd|webpwd))\s+.*", r"\1 ********", text, flags=re.I))
         await self.send(text_frame(text))
         if text.strip().lower() in ("--gps on", "--gps off", "--track on", "--track off",
                                     "--display on", "--display off", "--msgwake on", "--msgwake off"):
@@ -1214,6 +1215,15 @@ NODE_FIELDS = [
     ("Switches", "track", "Track", "bool", ("SN", "TRACK"), "--track"),
     ("Switches", "display", "Display", "bool", None, "--display"),
     ("Switches", "msgwake", "Message wake (newer firmware)", "bool", ("SN1", "MWAKE"), "--msgwake"),
+    # WiFi (nodes with WiFi, e.g. ESP32 boards). The node does not report these over BLE, so they are
+    # write-only: sent whenever filled in. The password is never exported or logged. Reboot to apply.
+    ("WiFi", "ssid", "WiFi name (SSID)", "ssid", None, "--setssid"),
+    ("WiFi", "wifipwd", "WiFi password", "pwd", None, "--setpwd"),
+    ("WiFi", "ownip", "Fixed IP (empty = DHCP)", "ip", None, "--ownip"),
+    ("WiFi", "owngw", "Gateway", "ip", None, "--owngw"),
+    ("WiFi", "ownms", "Subnet mask", "ip", None, "--ownms"),
+    ("WiFi", "extudp", "Ext. UDP", "bool", None, "--extudp"),
+    ("WiFi", "extudpip", "Ext. UDP target IP (hub PC)", "ip", None, "--extudpip"),
 ]
 # hub-side settings (hub_config.json), not sent to the node: key, label, kind, config key
 HUB_FIELDS = [
@@ -1269,6 +1279,20 @@ def check_value(kind, text):
         if not re.fullmatch(r"\d{1,5}(;\d{1,5}){0,5}", t):
             raise ValueError("numbers separated by ';', e.g. 262;20")
         return t
+    if kind == "ssid":
+        if not 1 <= len(t.encode("utf-8")) <= 32 or t.startswith("--"):
+            raise ValueError("1 to 32 characters")
+        return t
+    if kind == "pwd":
+        if not 8 <= len(t) <= 63 or "\n" in t:
+            raise ValueError("8 to 63 characters")
+        return t
+    if kind == "ip":
+        import ipaddress
+        try:
+            return str(ipaddress.IPv4Address(t))
+        except ValueError:
+            raise ValueError("IPv4 address like 192.168.1.5")
     if kind == "text":
         if t.startswith("--") or "\n" in t:
             raise ValueError("plain text, not starting with '--'")
@@ -1322,8 +1346,8 @@ def settings_to_xml(node: dict, hubcfg: dict) -> str:
     import xml.etree.ElementTree as ET
     root = ET.Element(CONFIG_TAG, version="1")
     n = ET.SubElement(root, "node")
-    for _sec, key, *_ in NODE_FIELDS:
-        if node.get(key, "") != "":
+    for _sec, key, _lbl, kind, *_ in NODE_FIELDS:
+        if node.get(key, "") != "" and kind != "pwd":        # passwords stay out of the file
             ET.SubElement(n, key).text = node[key]
     h = ET.SubElement(root, "hub")
     for key, *_ in HUB_FIELDS:
@@ -1347,7 +1371,7 @@ def settings_from_xml(text: str):
                            ("hub", hubd, {k: kind for k, _l, kind, _c in HUB_FIELDS})):
         el = root.find(sec)
         for ch in (el if el is not None else []):
-            if ch.tag in spec and (ch.text or "").strip():
+            if ch.tag in spec and spec[ch.tag] != "pwd" and (ch.text or "").strip():
                 try:
                     tab[ch.tag] = check_value(spec[ch.tag], ch.text)
                 except (ValueError, TypeError) as e:
@@ -1403,6 +1427,8 @@ def open_settings(root, hub, cfg: dict, run_cmds):
             w = ttk.Combobox(f, textvariable=v, values=APRS_TABLES, width=24)
         elif kind == "char":
             w = ttk.Combobox(f, textvariable=v, width=34)      # list depends on the table, see fill_symbols
+        elif kind == "pwd":
+            w = ttk.Entry(f, textvariable=v, width=26, show="*")
         else:
             w = ttk.Entry(f, textvariable=v, width=26)
         w.grid(row=row[sec], column=1, sticky="w", pady=1)
@@ -1426,7 +1452,8 @@ def open_settings(root, hub, cfg: dict, run_cmds):
                      text="Empty fields and fields equal to the node's value are not sent. Commands follow the "
                           "MeshCom firmware's console; a node that does not know one ignores it. Hub settings are "
                           "saved in hub_config.json (the NET console needs a restart). Console password and the "
-                          "BLE PIN of the node itself are not part of the file.")
+                          "BLE PIN of the node itself are not part of the file, nor is the WiFi password. WiFi values cannot be "
+                          "read back from the node.")
     note.pack(fill="x", padx=12)
     bar = ttk.Frame(win, padding=8)
     bar.pack(fill="x")
@@ -1486,7 +1513,13 @@ def open_settings(root, hub, cfg: dict, run_cmds):
         if cmds and not (hub.client and hub.client.is_connected):
             messagebox.showerror("Node settings", "Not connected - node settings cannot be sent.", parent=win)
             return
-        lines = ["Node: " + c for c in cmds] + [f"Hub: {k} = {v}" for k, v in changed_hub.items()]
+        kinds = {c: k for _s, _key, _l, k, _src, c in NODE_FIELDS}
+        shown = [c.split(" ", 1)[0] + (" ********" if kinds.get(c.split(" ", 1)[0]) == "pwd" else " " + c.split(" ", 1)[1])
+                 for c in cmds]
+        lines = ["Node: " + c for c in shown] + [f"Hub: {k} = {v}" for k, v in changed_hub.items()]
+        if any(c.split(" ", 1)[0] in ("--setssid", "--setpwd", "--ownip", "--owngw", "--ownms", "--extudp",
+                                      "--extudpip") for c in cmds):
+            lines.append("\nWiFi settings take effect after a node reboot (Reboot button).")
         if not messagebox.askokcancel("Apply settings", "\n".join(lines), parent=win):
             return
         apply_hub(changed_hub)
