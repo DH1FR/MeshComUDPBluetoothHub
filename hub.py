@@ -1429,7 +1429,7 @@ def plan_commands(values: dict, current: dict):
     cmds = []
     for _sec, key, _lbl, kind, _src, cmd in NODE_FIELDS:
         v = values.get(key, "")
-        if v == "" or v == current.get(key):
+        if not str(v).strip() or v == current.get(key):
             continue
         cmds.append(f"{cmd} {v}")
     return cmds
