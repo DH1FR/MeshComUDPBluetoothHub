@@ -86,6 +86,14 @@ Installiert nach `%LOCALAPPDATA%\MeshComHub` (eigene virtuelle Umgebung) und leg
 "MeshCom BLE UDP Hub" an. Optionen (`install.ps1` herunterladen und starten): `-InstallDir`, `-NoDesktopShortcut`,
 `-Start`, `-Uninstall`.
 
+**Alternative ohne Einzeiler** (z. B. wenn `raw.githubusercontent.com` blockiert ist): das
+[Zip des Repositorys](https://github.com/DH1FR/MeshComUDPBluetoothHub/archive/refs/heads/main.zip)
+herunterladen, entpacken und in PowerShell im entpackten Ordner ausführen:
+
+```
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
 ## Schnellstart
 
 ```
