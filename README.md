@@ -74,6 +74,19 @@ because the node must not join your network. Notes:
   `sudo apt install python3-tk`
 - A MeshCom node with BLE, firmware 4.40a (other 4.x versions are untested)
 
+## Install on Windows (PowerShell)
+
+One line, downloads the hub from GitHub and installs it. If Python 3.10+ is missing it is installed first
+(winget, or the installer from python.org). Running it again updates; your `hub_config.json` is kept.
+
+```
+irm https://raw.githubusercontent.com/DH1FR/MeshComUDPBluetoothHub/main/install.ps1 | iex
+```
+
+It installs to `%LOCALAPPDATA%\MeshComHub` (own virtual environment) and adds a Start menu entry and a desktop shortcut
+"MeshCom BLE UDP Hub". Options (download `install.ps1` and run it): `-InstallDir`, `-NoDesktopShortcut`,
+`-Start`, `-Uninstall`.
+
 ## Quick start
 
 ```
