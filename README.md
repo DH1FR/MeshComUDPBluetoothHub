@@ -56,9 +56,9 @@ because the node must not join your network. Notes:
     Restart the hub after updating it.
   - other `--commands` are sent to the node over BLE (see limitations)
 - Optional monitor window (`--gui`): pick the node from a list of nearby nodes, live view of
-  messages, positions, acks and MHeard, command line, switch buttons for *GPS*, *Track* and *Display* that show the node's state (green = on, grey = off,
+  messages, positions, acks and MHeard, command line, switch buttons for *GPS*, *Track* and *Display* (plus *Wake* and *Beep*, shown only when the firmware reports them; *Beep* is T114 only) that show the node's state (green = on, grey = off,
   ? = unknown) and toggle it on click, plus *Send position*, *Info* and *Reboot* (asks first)
-- Settings dialog (`Settings...` button): edit callsign, name, APRS comment/symbol, groups, position, TX power, UTC offset, max hop, gateway/mesh/via and the GPS/Track/Display/Message-wake switches plus the hub's own ports, load them from the node, apply only what changed, and import/export everything as XML (`meshcom-node-config`). Console password is never exported.
+- Settings dialog (`Settings...` button): edit callsign, name, APRS comment/symbol, groups, position, TX power, UTC offset, max hop, gateway/mesh/via and the GPS/Track/Display/Message-wake/Beeper switches plus the hub's own ports, load them from the node, apply only what changed, and import/export everything as XML (`meshcom-node-config`). Console password is never exported.
 - Status bar: battery symbol with level, GPS state, satellites (bar graph), own position and sensor values
 - The node's own position and, if it has sensors, its own telemetry are passed to WebDesk (`src_type: "node"`)
 - Both UDP ports are visible and editable in the window without a restart: **UDP port** (where the hub listens,
