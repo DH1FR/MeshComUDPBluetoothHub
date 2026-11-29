@@ -160,7 +160,11 @@ class UdpSide(asyncio.DatagramProtocol):
             return  # registration only
         if t == "msg":
             dst, msg = j.get("dst", "*"), j.get("msg", "")
-            if msg.startswith("--"):  # console command: sent as is, no {dst}
+            # A text starting with "--" is a console command only when it is not addressed to another
+            # station: a direct message to a callsign (or a group) is always a message, whatever it says.
+            own = (self.hub.own_call or "").upper()
+            is_cmd_dst = dst in ("", "*", "none") or dst.upper() == own
+            if msg.startswith("--") and is_cmd_dst:  # console command: sent as is, no {dst}
                 asyncio.ensure_future(self.hub.command(msg))
             else:
                 asyncio.ensure_future(self.hub.send(text_frame("{%s}%s" % (dst, msg))))
@@ -795,6 +799,7 @@ class Hub:
                             await self.send(hello_frame(self.pin))
                             await asyncio.sleep(0.3)
                             await self.send(time_frame())
+                            await self.send(text_frame("--wifiset"))   # WiFi / network frames (SW, S2) for the settings dialog
                             self.status.clear()
                             self.status_ts.clear()
                             refresher = asyncio.ensure_future(self.refresh_status())
@@ -822,6 +827,7 @@ class Hub:
                     await asyncio.sleep(0.5)
             else:
                 emit("SYS", "BLE disconnected")
+                self.set_state("disconnected")
                 await asyncio.sleep(2)   # give the node time to release the link before the next connect
 
     async def guarded(self, addr, coro):
@@ -1020,7 +1026,7 @@ def run_gui(hub: "Hub", cfg: dict):
         threading.Thread(target=work, daemon=True).start()
 
     def do_connect():
-        if state["connected"] or hub.target:
+        if hub.target:       # connected, connecting or retrying: this click means Disconnect
             hub.set_target(None)
             conn_btn.config(text="Connect")
             return
@@ -1155,21 +1161,18 @@ def run_gui(hub: "Hub", cfg: dict):
     conn_btn.config(command=do_connect)
 
     def on_scan(res):
-        keep = combo.get()
+        keep_addr = devs.get(combo.get())
         for name, addr, rssi in res:
-            devs[f"{name}  ({rssi} dBm)"] = addr
-            # drop stale label for same address
-            for k in [k for k, a in devs.items() if a == addr and not k.startswith(name)]:
+            # one entry per address: drop the old label (same node, older RSSI or the saved one) first
+            for k in [k for k, a in devs.items() if a == addr]:
                 del devs[k]
+            devs[f"{name}  ({rssi} dBm)"] = addr
         combo["values"] = list(devs)
-        if not combo.get() and devs:
+        label = next((k for k, a in devs.items() if a == (keep_addr or cfg.get("address"))), None)
+        if label:
+            combo.set(label)                # same node, new label (RSSI changed)
+        elif not combo.get() and devs:
             combo.current(0)
-        elif keep in devs:
-            combo.set(keep)
-        else:
-            for k, a in devs.items():  # same address, new label (rssi changed)
-                if a == cfg.get("address"):
-                    combo.set(k)
         scan_btn.state(["!disabled"])
 
     def poll():
@@ -1237,12 +1240,12 @@ NODE_FIELDS = [
     ("Identity", "call", "Callsign", "call", ("I", "CALL"), "--setcall"),
     ("Identity", "name", "Name", "text", ("SA", "NAME"), "--setname"),
     ("Identity", "atxt", "APRS comment", "text", ("SA", "ATXT"), "--atxt"),
-    ("Identity", "symid", "APRS symbol table", "char", ("SA", "SYMID"), "--symid"),
-    ("Identity", "symcd", "APRS symbol code", "char", ("SA", "SYMCD"), "--symcd"),
+    ("Identity", "symid", "APRS symbol table", "symtab", ("SA", "SYMID"), "--symid"),
+    ("Identity", "symcd", "APRS symbol code", "symcode", ("SA", "SYMCD"), "--symcd"),
     ("Identity", "groups", "Groups (a;b;c, max 6)", "groups", None, "--setgrc"),
     ("Position", "lat", "Latitude (deg)", "lat", ("G", "LAT"), "--setlat"),
     ("Position", "lon", "Longitude (deg)", "lon", ("G", "LON"), "--setlon"),
-    ("Position", "alt", "Altitude (m)", "int", ("G", "ALT"), "--setalt"),
+    ("Position", "alt", "Altitude (m)", "alt", ("G", "ALT"), "--setalt"),
     ("Radio / mesh", "txpower", "TX power (dBm)", "txp", ("SN", "TXP"), "--txpower"),
     ("Radio / mesh", "utcoff", "UTC offset (h)", "float", ("SN", "UTCOF"), "--utcoff"),
     ("Radio / mesh", "maxhop", "Max hop", "hop", ("SN1", "MHOP"), "--maxhop"),
@@ -1253,18 +1256,19 @@ NODE_FIELDS = [
     ("Switches", "track", "Track", "bool", ("SN", "TRACK"), "--track"),
     ("Switches", "display", "Display", "bool", None, "--display"),
     ("Switches", "msgwake", "Message wake (newer firmware)", "bool", ("SN1", "MWAKE"), "--msgwake"),
-    # WiFi (nodes with WiFi, e.g. ESP32 boards). The node does not report these over BLE, so they are
-    # write-only: sent whenever filled in. The password is never exported or logged. Reboot to apply.
-    ("WiFi", "ssid", "WiFi name (SSID)", "ssid", None, "--setssid"),
+    # WiFi (nodes with WiFi, e.g. ESP32 boards). Values come from the node's "--wifiset" answer (SW/S2 frames),
+    # SN (WS) and SN1 (WSPWD); SSID/PW/--passwd are never reported back. The ORDER matters (checked against
+    # the firmware): "--extudp on" is refused until an ext-UDP IP is set, "--webserver on" until an SSID is set.
+    ("WiFi", "ssid", "WiFi name (SSID)", "ssid", ("SW", "SSID"), "--setssid"),
     ("WiFi", "wifipwd", "WiFi password", "pwd", None, "--setpwd"),
-    ("WiFi", "ownip", "Fixed IP (empty = DHCP)", "ip", None, "--ownip"),
-    ("WiFi", "owngw", "Gateway", "ip", None, "--owngw"),
-    ("WiFi", "ownms", "Subnet mask", "ip", None, "--ownms"),
-    ("WiFi", "extudp", "Ext. UDP", "bool", None, "--extudp"),
-    ("WiFi", "extudpip", "Ext. UDP target IP (hub PC)", "ip", None, "--extudpip"),
-    ("WiFi", "passwd", "Node password (--passwd)", "secret", None, "--passwd"),
-    ("WiFi", "webserver", "Web server", "bool", None, "--webserver"),
-    ("WiFi", "webpwd", "Web server password", "secret", None, "--webpwd"),
+    ("WiFi", "ownip", "Fixed IP (empty = DHCP)", "ip", ("S2", "OWNIP"), "--setownip"),
+    ("WiFi", "owngw", "Gateway", "ip", ("S2", "OWNGW"), "--setowngw"),
+    ("WiFi", "ownms", "Subnet mask", "ip", ("S2", "OWNMS"), "--setownms"),
+    ("WiFi", "extudpip", "Ext. UDP target IP (hub PC)", "ip", ("S2", "EUDPIP"), "--extudpip"),
+    ("WiFi", "extudp", "Ext. UDP", "bool", ("S2", "EUDP"), "--extudp"),
+    ("WiFi", "passwd", "Remote/console password (--passwd)", "rmpass", None, "--passwd"),
+    ("WiFi", "webpwd", "Web server password", "secret", ("SN1", "WSPWD"), "--webpwd"),
+    ("WiFi", "webserver", "Web server", "bool", ("SN", "WS"), "--webserver"),
 ]
 # hub-side settings (hub_config.json), not sent to the node: key, label, kind, config key
 HUB_FIELDS = [
@@ -1274,6 +1278,7 @@ HUB_FIELDS = [
     ("console_host", "NET console host", "text", "console_host"),
     ("console_port", "NET console port (0 = off)", "port0", "console_port"),
 ]
+REBOOT_CMDS = ("--setssid", "--setpwd", "--setownip", "--setowngw", "--setownms", "--setcall")
 CONFIG_TAG = "meshcom-node-config"
 # APRS symbols to pick from (the field also accepts any single character typed by hand)
 APRS_TABLES = ["/ - Primary table", "\\ - Alternate table"]
@@ -1310,11 +1315,19 @@ def check_value(kind, text):
         if not re.fullmatch(r"[A-Za-z0-9/]{3,10}(-\d{1,2})?", t):
             raise ValueError("callsign like DH1FR-4")
         return t.upper()
-    if kind == "char":
+    if kind in ("symtab", "symcode"):
         if len(t) > 2 and t[1:3] == " -":      # "c - description" picked from the list
             t = t[0]
         if len(t) != 1:
             raise ValueError("a single character")
+        if kind == "symtab" and not (t in "/\\" or t.isdigit() or ("A" <= t <= "Z")):
+            raise ValueError("table: slash, backslash, 0-9 or A-Z")
+        if kind == "symcode" and not ("!" <= t <= "}"):
+            raise ValueError("code: a character from ! to }")
+        return t
+    if kind == "rmpass":
+        if not 1 <= len(t) <= 14 or not all(" " <= c <= "~" for c in str(text).rstrip(" ")) or str(text)[:1] == " ":
+            raise ValueError("1 to 14 printable ASCII characters, no leading blank")
         return t
     if kind == "groups":
         if not re.fullmatch(r"\d{1,5}(;\d{1,5}){0,5}", t):
@@ -1351,7 +1364,7 @@ def check_value(kind, text):
         return t
     n = _num(t)
     lo, hi = {"lat": (-90, 90), "lon": (-180, 180), "txp": (0, 30), "hop": (1, 15), "float": (-14, 14),
-              "int": (-1000, 1000000), "port": (1, 65535), "port0": (0, 65535)}[kind]
+              "int": (-1000, 1000000), "alt": (0, 40000), "port": (1, 65535), "port0": (0, 65535)}[kind]
     if not lo <= n <= hi:
         raise ValueError(f"{lo} to {hi}")
     if kind in ("lat", "lon", "float"):
@@ -1374,6 +1387,10 @@ def node_values(hub) -> dict:
                 out[key] = "off" if st["SN"]["DISP"] else "on"
         elif src and src[1] in (st.get(src[0]) or {}):
             v = st[src[0]][src[1]]
+            if key == "ssid" and (st.get("SW") or {}).get("AP"):
+                continue                     # access-point mode reports the BLE name here, not an SSID
+            if kind in ("ip",) and v in ("0.0.0.0", "none"):
+                continue
             if kind == "bool":
                 v = "on" if v else "off"
             elif kind == "float":
@@ -1392,7 +1409,7 @@ def settings_to_xml(node: dict, hubcfg: dict) -> str:
     root = ET.Element(CONFIG_TAG, version="1")
     n = ET.SubElement(root, "node")
     for _sec, key, _lbl, kind, *_ in NODE_FIELDS:
-        if node.get(key, "") != "" and kind not in ("pwd", "secret"):        # passwords stay out of the file
+        if node.get(key, "") != "" and kind not in ("pwd", "secret", "rmpass"):        # passwords stay out of the file
             ET.SubElement(n, key).text = node[key]
     h = ET.SubElement(root, "hub")
     for key, *_ in HUB_FIELDS:
@@ -1416,7 +1433,7 @@ def settings_from_xml(text: str):
                            ("hub", hubd, {k: kind for k, _l, kind, _c in HUB_FIELDS})):
         el = root.find(sec)
         for ch in (el if el is not None else []):
-            if ch.tag in spec and spec[ch.tag] not in ("pwd", "secret") and (ch.text or "").strip():
+            if ch.tag in spec and spec[ch.tag] not in ("pwd", "secret", "rmpass") and (ch.text or "").strip():
                 try:
                     tab[ch.tag] = check_value(spec[ch.tag], ch.text)
                 except (ValueError, TypeError) as e:
@@ -1432,7 +1449,8 @@ def plan_commands(values: dict, current: dict):
         if not str(v).strip() or v == current.get(key):
             continue
         cmds.append(f"{cmd} {v}")
-    return cmds
+    # --setcall / WiFi / IP commands restart the node by themselves ~15 s later: send them last
+    return sorted(cmds, key=lambda c: c.split(" ", 1)[0] in REBOOT_CMDS)
 
 
 def open_settings(root, hub, cfg: dict, run_cmds):
@@ -1468,11 +1486,11 @@ def open_settings(root, hub, cfg: dict, run_cmds):
         v = tk.StringVar()
         if kind == "bool":
             w = ttk.Combobox(f, textvariable=v, values=("", "on", "off"), width=8, state="readonly")
-        elif kind == "char" and key == "symid":
+        elif kind == "symtab":
             w = ttk.Combobox(f, textvariable=v, values=APRS_TABLES, width=24)
-        elif kind == "char":
+        elif kind == "symcode":
             w = ttk.Combobox(f, textvariable=v, width=34)      # list depends on the table, see fill_symbols
-        elif kind in ("pwd", "secret"):
+        elif kind in ("pwd", "secret", "rmpass"):
             w = ttk.Entry(f, textvariable=v, width=26, show="*")
         else:
             w = ttk.Entry(f, textvariable=v, width=26)
@@ -1494,11 +1512,11 @@ def open_settings(root, hub, cfg: dict, run_cmds):
     vars_[(False, "symid")].trace_add("write", fill_symbols)
 
     note = ttk.Label(win, foreground="#666666", justify="left", wraplength=640,
-                     text="Empty fields and fields equal to the node's value are not sent. Commands follow the "
-                          "MeshCom firmware's console; a node that does not know one ignores it. Hub settings are "
-                          "saved in hub_config.json (the NET console needs a restart). Console password and the "
-                          "BLE PIN of the node itself are not part of the file, nor is the WiFi password. WiFi values cannot be "
-                          "read back from the node.")
+                     text="Empty fields and fields equal to the node's value are not sent; to clear a text value "
+                          "(comment, name, SSID, passwords) type none. Commands and value limits follow the MeshCom "
+                          "firmware. Hub settings are saved in hub_config.json (the NET console needs a restart). "
+                          "Passwords (WiFi, remote, web) and the node's BLE PIN are not part of the XML file; the "
+                          "WiFi password and --passwd cannot be read back from the node.")
     note.pack(fill="x", padx=12)
     bar = ttk.Frame(win, padding=8)
     bar.pack(fill="x")
@@ -1540,10 +1558,17 @@ def open_settings(root, hub, cfg: dict, run_cmds):
         return out
 
     def read_node():
-        cur = node_values(hub)
-        if not cur:
-            messagebox.showinfo("Node settings", "No node data yet - connect to a node first.", parent=win)
-        put(cur, hub_now())
+        def show():
+            cur = node_values(hub)
+            if not cur:
+                messagebox.showinfo("Node settings", "No node data yet - connect to a node first.", parent=win)
+            put(cur, hub_now())
+
+        if hub.client and hub.client.is_connected:
+            run_cmds(["--wifiset"])          # the node answers with its WiFi / network frames (SW, S2)
+            win.after(1500, show)
+        else:
+            show()
 
     def apply():
         got = collect()
@@ -1559,12 +1584,12 @@ def open_settings(root, hub, cfg: dict, run_cmds):
             messagebox.showerror("Node settings", "Not connected - node settings cannot be sent.", parent=win)
             return
         kinds = {c: k for _s, _key, _l, k, _src, c in NODE_FIELDS}
-        shown = [c.split(" ", 1)[0] + (" ********" if kinds.get(c.split(" ", 1)[0]) in ("pwd", "secret") else " " + c.split(" ", 1)[1])
+        shown = [c.split(" ", 1)[0] + (" ********" if kinds.get(c.split(" ", 1)[0]) in ("pwd", "secret", "rmpass") else " " + c.split(" ", 1)[1])
                  for c in cmds]
         lines = ["Node: " + c for c in shown] + [f"Hub: {k} = {v}" for k, v in changed_hub.items()]
-        if any(c.split(" ", 1)[0] in ("--setssid", "--setpwd", "--ownip", "--owngw", "--ownms", "--extudp",
-                                      "--extudpip", "--webserver", "--webpwd") for c in cmds):
-            lines.append("\nWiFi settings take effect after a node reboot (Reboot button).")
+        if any(c.split(" ", 1)[0] in REBOOT_CMDS for c in cmds):
+            lines.append("\nThe node restarts by itself about 15 s after callsign / WiFi / IP changes; "
+                         "the hub reconnects.")
         if not messagebox.askokcancel("Apply settings", "\n".join(lines), parent=win):
             return
         apply_hub(changed_hub)
