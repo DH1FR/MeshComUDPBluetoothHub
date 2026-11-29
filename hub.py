@@ -197,6 +197,17 @@ class Hub:
         self.status_ts = {}   # TYP -> time.monotonic() when received
         self.own_pos_sent = None  # (lat, lon, monotonic) of the last own position given to WebDesk
 
+    def reset_node_data(self):
+        """Forget everything learned from the node (switches, settings, call, firmware, battery, MHeard)."""
+        self.status.clear()
+        self.status_ts.clear()
+        self.mh.clear()
+        self.mh_full.clear()
+        self.own_call = ""
+        self.fw_str = ""
+        self.batt = 0
+        self.own_pos_sent = None
+
     async def send(self, frame: bytes):
         if self.client and self.client.is_connected:
             emit("RAW", f"TX {frame.hex(' ')}")
@@ -827,8 +838,7 @@ class Hub:
                         await asyncio.wait_for(client.disconnect(), 5)
                     except Exception:
                         pass
-                self.status.clear()          # do not show the old node's data for the next one
-                self.status_ts.clear()
+                self.reset_node_data()       # same state as after a hub restart
             if self.target == addr:  # lost or not reachable, not user-initiated: retry
                 self.set_state("retry in 5 s")
                 for _ in range(10):
