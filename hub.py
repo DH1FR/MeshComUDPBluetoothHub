@@ -1242,6 +1242,7 @@ NODE_FIELDS = [
     ("Identity", "atxt", "APRS comment", "text", ("SA", "ATXT"), "--atxt"),
     ("Identity", "symid", "APRS symbol table", "symtab", ("SA", "SYMID"), "--symid"),
     ("Identity", "symcd", "APRS symbol code", "symcode", ("SA", "SYMCD"), "--symcd"),
+    ("Identity", "asym", "APRS symbol mode (GPS)", "autosym", ("SN1", "ASYM"), "--gps"),
     ("Identity", "groups", "Groups (a;b;c, max 6)", "groups", None, "--setgrc"),
     ("Position", "lat", "Latitude (deg)", "lat", ("G", "LAT"), "--setlat"),
     ("Position", "lon", "Longitude (deg)", "lon", ("G", "LON"), "--setlon"),
@@ -1325,6 +1326,10 @@ def check_value(kind, text):
         if kind == "symcode" and not ("!" <= t <= "}"):
             raise ValueError("code: a character from ! to }")
         return t
+    if kind == "autosym":
+        if t.lower() not in ("auto", "fixed"):
+            raise ValueError("auto or fixed")
+        return t.lower()
     if kind == "rmpass":
         if not 1 <= len(t) <= 14 or not all(" " <= c <= "~" for c in str(text).rstrip(" ")) or str(text)[:1] == " ":
             raise ValueError("1 to 14 printable ASCII characters, no leading blank")
@@ -1393,6 +1398,8 @@ def node_values(hub) -> dict:
                 continue
             if kind == "bool":
                 v = "on" if v else "off"
+            elif kind == "autosym":
+                v = "auto" if v else "fixed"
             elif kind == "float":
                 v = f"{float(v):g}"
             if v not in (None, ""):
@@ -1448,7 +1455,10 @@ def plan_commands(values: dict, current: dict):
         v = values.get(key, "")
         if not str(v).strip() or v == current.get(key):
             continue
-        cmds.append(f"{cmd} {v}")
+        if kind == "autosym":                 # "--gps autosymbol" / "--gps fixsymbol", no on/off
+            cmds.append("--gps autosymbol" if v == "auto" else "--gps fixsymbol")
+        else:
+            cmds.append(f"{cmd} {v}")
     # --setcall / WiFi / IP commands restart the node by themselves ~15 s later: send them last
     return sorted(cmds, key=lambda c: c.split(" ", 1)[0] in REBOOT_CMDS)
 
@@ -1486,6 +1496,8 @@ def open_settings(root, hub, cfg: dict, run_cmds):
         v = tk.StringVar()
         if kind == "bool":
             w = ttk.Combobox(f, textvariable=v, values=("", "on", "off"), width=8, state="readonly")
+        elif kind == "autosym":
+            w = ttk.Combobox(f, textvariable=v, values=("", "auto", "fixed"), width=8, state="readonly")
         elif kind == "symtab":
             w = ttk.Combobox(f, textvariable=v, values=APRS_TABLES, width=24)
         elif kind == "symcode":
