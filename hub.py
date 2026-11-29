@@ -82,6 +82,7 @@ HELP_LINES = [
     "--sendpos        send position now",
     "--display on|off node display on / off",
     "--msgwake on|off a received message turns on a switched-off display (newer firmware); off: stays dark, messages are stored",
+    "--beep on|off    node beeper on / off (T114, newer firmware); --beeptest <Hz> [ms] plays a test tone",
     "--track on|off   TRACK mode (SmartBeaconing, position to MeshCom every 5 min)",
     "--reboot         restart the node (Bluetooth drops, the hub reconnects)",
     "--btcode NNNNNN  set BLE PIN (0 = off)",
@@ -587,11 +588,19 @@ class Hub:
             # newer firmware only (SN1 frame, key MWAKE); absent key = not supported
             sn1 = self.status.get("SN1") or {}
             return bool(sn1["MWAKE"]) if "MWAKE" in sn1 else None
+        if name == "beep":
+            # T114 / newer firmware only (SN1 frame, key BEEP); absent key = not supported
+            sn1 = self.status.get("SN1") or {}
+            return bool(sn1["BEEP"]) if "BEEP" in sn1 else None
         return bool(sn.get({"gps": "GPS", "track": "TRACK"}[name]))
 
     def has_msgwake(self):
         sn1 = self.status.get("SN1")
         return bool(sn1) and "MWAKE" in sn1 and bool(self.client and self.client.is_connected)
+
+    def has_beep(self):
+        sn1 = self.status.get("SN1")
+        return bool(sn1) and "BEEP" in sn1 and bool(self.client and self.client.is_connected)
 
     async def refresh_after_switch(self, sent):
         """The node pushes its settings after a switch command; if that does not arrive, ask for them."""
@@ -645,7 +654,8 @@ class Hub:
         emit("CMD", "> " + re.sub(r"^(--(?:setpwd|webpwd|passwd))\s+.*", r"\1 ********", text, flags=re.I))
         await self.send(text_frame(text))
         if text.strip().lower() in ("--gps on", "--gps off", "--track on", "--track off",
-                                    "--display on", "--display off", "--msgwake on", "--msgwake off"):
+                                    "--display on", "--display off", "--msgwake on", "--msgwake off",
+                                    "--beep on", "--beep off"):
             asyncio.ensure_future(self.refresh_after_switch(time.monotonic()))
 
     # ---- NET console emulation (WebDesk "NET Console", firmware net_console.cpp) ----
@@ -1095,6 +1105,9 @@ def run_gui(hub: "Hub", cfg: dict):
     wake_b = tk.Button(status_frame, text="Wake: ?", width=10, relief="raised", font=sw_font,
                        bd=1, padx=2, pady=0, command=lambda: toggle("msgwake"))
     toggles["msgwake"] = (wake_b, "Wake", "unset")
+    beep_b = tk.Button(status_frame, text="Beep: ?", width=10, relief="raised", font=sw_font,
+                      bd=1, padx=2, pady=0, command=lambda: toggle("beep"))
+    toggles["beep"] = (beep_b, "Beep", "hidden")      # shown only when the node reports BEEP (T114)
     wake_tip = ("A received message turns on a display that is switched off.\n"
                 "Off: the display stays dark, messages are stored and can be read with the button.")
     tip = {"w": None}
@@ -1119,13 +1132,13 @@ def run_gui(hub: "Hub", cfg: dict):
         for name, (b, label, shown) in list(toggles.items()):
             st = hub.switch_state(name)
             dim = False
-            if name == "msgwake":
-                if not hub.has_msgwake():
+            if name in ("msgwake", "beep"):
+                if not (hub.has_msgwake() if name == "msgwake" else hub.has_beep()):
                     if shown != "hidden":
                         b.pack_forget()
                         toggles[name] = (b, label, "hidden")
                     continue
-                dim = hub.switch_state("display") is True       # display on: no effect
+                dim = name == "msgwake" and hub.switch_state("display") is True       # display on: no effect
                 if shown == "hidden":
                     b.pack(side="right", padx=2, before=toggles["display"][0])
                     shown = "unset"
@@ -1256,6 +1269,7 @@ NODE_FIELDS = [
     ("Switches", "gps", "GPS", "bool", ("SN", "GPS"), "--gps"),
     ("Switches", "track", "Track", "bool", ("SN", "TRACK"), "--track"),
     ("Switches", "display", "Display", "bool", None, "--display"),
+    ("Switches", "beep", "Beeper (T114, newer firmware)", "bool", ("SN1", "BEEP"), "--beep"),
     ("Switches", "msgwake", "Message wake (newer firmware)", "bool", ("SN1", "MWAKE"), "--msgwake"),
     # WiFi (nodes with WiFi, e.g. ESP32 boards). Values come from the node's "--wifiset" answer (SW/S2 frames),
     # SN (WS) and SN1 (WSPWD); SSID/PW/--passwd are never reported back. The ORDER matters (checked against
