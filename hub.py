@@ -1032,6 +1032,7 @@ def run_gui(hub: "Hub", cfg: dict):
 
     def do_scan():
         if hub.loop is None:
+            emit("SYS", "The hub is not running (see the message above) - restart it")
             return
         scan_btn.state(["disabled"])
 
@@ -1246,7 +1247,19 @@ def run_gui(hub: "Hub", cfg: dict):
             wd_lbl.config(text="NET console only", foreground="#b36b00")
         root.after(100, poll)
 
-    threading.Thread(target=lambda: asyncio.run(hub.run()), daemon=True).start()
+    def hub_thread():
+        try:
+            asyncio.run(hub.run())
+        except Exception as e:
+            hub.loop = None                  # the loop is gone: Scan / Connect must not use it any more
+            if isinstance(e, OSError):
+                emit("SYS", f"Hub could not start: {e} - is another hub window still running "
+                            f"(UDP port {hub.args.udp_port} / NET console port {hub.args.console_port})? "
+                            "Close it and start the hub again.")
+            else:
+                emit("SYS", f"Hub stopped: {e!r}")
+
+    threading.Thread(target=hub_thread, daemon=True).start()
     poll()
     do_scan_later = lambda: do_scan()
     root.after(800, do_scan_later)          # list nodes nearby right away
