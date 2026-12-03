@@ -63,6 +63,7 @@ nachgebildet; es ist kein WebDesk-Code enthalten.
 ## 3. Dependencies (not bundled) / Abhängigkeiten (nicht mitgeliefert)
 
 - [bleak](https://github.com/hbldh/bleak) – Bluetooth LE client, MIT License
+- [pyserial](https://github.com/pyserial/pyserial) – serial port access (optional, USB console window), BSD 3-Clause License
 - Python standard library (incl. `tkinter` for the optional window) – PSF License
 
 ## 4. Protocols and specifications / Protokolle und Spezifikationen

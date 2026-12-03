@@ -6,7 +6,7 @@
   - makes sure Python 3.10+ is there (installs it with winget if not)
   - downloads the repository as a zip from GitHub (no git needed)
   - copies it to the install folder, keeping an existing hub_config.json
-  - creates a virtual environment and installs the requirements (bleak)
+  - creates a virtual environment and installs the requirements (bleak, pyserial)
   - creates a Start menu and a desktop shortcut (-NoDesktopShortcut: no desktop one)
   Running it again updates the installation.
 

@@ -58,6 +58,11 @@ Node nicht ins eigene Netz soll. Hinweise:
   Nachrichten, Positionen, Quittungen und MHeard, Befehlszeile, Schalter für *GPS*, *Track* und *Display* (dazu *Wake* und *Beep*, nur wenn die Firmware sie meldet; *Beep* nur T114), die den Zustand des Nodes zeigen (grün = an, grau = aus,
   ? = unbekannt) und per Klick umschalten, dazu *Position senden*, *Info* und *Reboot* (fragt vorher nach)
 - Einstellungsdialog (Button `Settings...`): Rufzeichen, Name, APRS-Kommentar/-Symbol, Gruppen, Position, Sendeleistung, UTC-Offset, Max-Hop, Gateway/Mesh/Via und die Schalter GPS/Track/Display/Message-Wake/Beeper sowie die Hub-Ports bearbeiten, vom Node lesen, nur Änderungen senden und alles als XML (`meshcom-node-config`) importieren/exportieren. Das Konsolen-Passwort wird nie exportiert.
+- **USB-Konsole** (Button `USB console...`, braucht `pyserial`): Terminalfenster für die serielle USB-Schnittstelle des Nodes (COM / `ttyACM`), unabhängig von der BLE-Verbindung.
+  Befehl eintippen und alles sehen, was der Node über USB ausgibt (`--help`, `--info`, Debug-Ausgaben, ...). Port und Baudrate wählst du im Fenster (Bluetooth-Ports werden ausgeblendet),
+  dazu Befehls-Historie (↑/↓), Filter, Pause, Löschen, Log speichern und automatisches Wiederverbinden nach einem Reboot oder erneutem Einstecken. Die Firmware echot die Eingabe selbst, ein lokales Echo gibt es nicht.
+  `--` wird bei Befehlen automatisch ergänzt (abschaltbar, um Rohzeilen wie `::text` oder `{...}` zu senden). Eingegebene Passwörter erscheinen im Echo.
+  Den Port kann nur ein Programm belegen: andere Terminals und Flasher vorher schließen (und ihn nie mit 1200 Baud öffnen, das startet einen nRF52 im Bootloader neu).
 - Statusleiste: Batteriesymbol mit Füllstand, GPS-Status, Satelliten (Balkenanzeige), eigene Position und Sensorwerte
 - Die eigene Position und, falls der Node Sensoren hat, seine eigene Telemetrie gehen an WebDesk (`src_type: "node"`)
 - Beide UDP-Ports sind im Fenster sichtbar und ohne Neustart änderbar: **UDP port** (Port, auf dem der Hub
@@ -68,7 +73,7 @@ Node nicht ins eigene Netz soll. Hinweise:
 ## Voraussetzungen
 
 - Python 3.10+
-- `pip install -r requirements.txt` (nur `bleak`)
+- `pip install -r requirements.txt` (`bleak`, und `pyserial` für das optionale USB-Konsolenfenster)
 - Ein Bluetooth-LE-Adapter. Unter Linux/Raspberry Pi muss BlueZ laufen; für das Fenster
   `sudo apt install python3-tk`
 - Ein MeshCom-Node mit BLE, Firmware 4.40a (andere 4.x-Versionen sind ungetestet)
@@ -153,7 +158,7 @@ Diese Datei enthält die PIN im Klartext und ist per `.gitignore` ausgeschlossen
 
 - **Konsolenausgabe:** Die Firmware schickt nur einen Teil der Befehlsantworten über BLE. `--help`, `--info`
   und die meisten Textausgaben gehen nur an die serielle USB-Schnittstelle und erscheinen deshalb nicht in der
-  NET Console. `--help` beantwortet der Hub selbst mit einer kurzen Liste und diesem Hinweis. `--mheard` beantwortet der Hub aus den MH-Frames; es enthält **keine Positionen**
+  NET Console (das Fenster **USB console** zeigt sie, wenn der Node angesteckt ist). `--help` beantwortet der Hub selbst mit einer kurzen Liste und diesem Hinweis. `--mheard` beantwortet der Hub aus den MH-Frames; es enthält **keine Positionen**
   (`lat/lon/alt = NA`).
 - RSSI/SNR von Nachrichten und Positionen stammen aus dem letzten MHeard-Eintrag der Station (0, wenn
   unbekannt); die BLE-Frames tragen sie nicht.

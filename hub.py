@@ -1180,6 +1180,8 @@ def run_gui(hub: "Hub", cfg: dict):
 
     ttk.Button(cmdbar, text="Settings...",
                command=lambda: open_settings(root, hub, cfg, run_cmds)).pack(side="left", padx=2)
+    ttk.Button(cmdbar, text="USB console...",
+               command=lambda: open_serial_window(root, cfg)).pack(side="left", padx=2)
 
     scan_btn.config(command=do_scan)
     conn_btn.config(command=do_connect)
@@ -1266,6 +1268,381 @@ def run_gui(hub: "Hub", cfg: dict):
     if cfg.get("address") and cfg.get("autoconnect", True):
         root.after(900, do_connect)         # reconnect to last node
     root.mainloop()
+
+
+# ---- USB serial console window (optional, needs pyserial) -------------------------------------------------
+# Talks to the node over its USB serial port (COM / ttyACM): a plain terminal, independent of the BLE link.
+# The firmware reads lines that start with "--" (command), ":" (message) or "{" (JSON), ends them at CR/LF and
+# echoes every received character itself, so there is no local echo. It prints --help, --info, debug output
+# etc. on USB only - that is what this window shows.
+SERIAL_BAUDS = ("115200", "9600", "19200", "38400", "57600", "230400", "460800", "921600")  # never 1200: the
+# nRF52 bootloader treats opening the port at 1200 baud as "reboot into DFU"
+SERIAL_MAX_LINES = 5000
+
+
+def list_serial_ports():
+    """[(device, label)] of the serial ports, USB devices first, Bluetooth serial profiles left out."""
+    from serial.tools import list_ports
+    found = []
+    for p in list_ports.comports():
+        if "BTHENUM" in (p.hwid or "").upper():
+            continue
+        found.append((0 if p.vid else 1, p.device, f"{p.device} - {p.description}"))
+    found.sort()
+    return [(dev, label) for _, dev, label in found]
+
+
+class SerialLink:
+    """One open serial port plus a reader thread. Items for the GUI land in `q`:
+    ("line", time, text) for every received line, ("lost", time, reason) when the port vanishes."""
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.ser = None
+        self.port = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def open(self, port: str, baud: int):
+        import serial
+        self.close()
+        # DTR/RTS stay at pyserial's defaults (asserted): the nRF52 firmware only talks while DTR is set,
+        # and with both asserted a classic ESP32 auto-reset circuit does not reset the board either.
+        ser = serial.Serial(port, baud, timeout=0.2, write_timeout=2)
+        self.ser, self.port = ser, port
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, args=(ser,), daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        t, self._thread = self._thread, None
+        if t is not None and t is not threading.current_thread():
+            t.join(1.0)
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+
+    def write(self, text: str):
+        if not self.is_open:
+            raise OSError("port not open")
+        # LF only: the firmware ends the line at CR or LF and drops a second terminator
+        self.ser.write((text + "\n").encode("utf-8", "replace"))
+
+    def _run(self, ser):
+        import codecs
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        buf, last = "", time.monotonic()
+        try:
+            while not self._stop.is_set():
+                data = ser.read(ser.in_waiting or 1)
+                if data:
+                    buf += dec.decode(data).replace("\r", "")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        self.q.put(("line", time.strftime("%H:%M:%S"), line))
+                    last = time.monotonic()
+                elif buf and time.monotonic() - last > 0.3:   # output without a newline (e.g. the echo)
+                    self.q.put(("line", time.strftime("%H:%M:%S"), buf))
+                    buf = ""
+        except Exception as e:
+            if not self._stop.is_set():
+                self.q.put(("lost", time.strftime("%H:%M:%S"), str(e) or repr(e)))
+        finally:
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+
+_serial_win = None
+
+
+def open_serial_window(root, cfg: dict):
+    """Open (or raise) the USB serial console window."""
+    global _serial_win
+    try:
+        import serial  # noqa: F401
+        from serial.tools import list_ports  # noqa: F401
+    except ImportError:
+        from tkinter import messagebox
+        messagebox.showinfo("USB serial console", "The serial console needs the pyserial package:\n\n"
+                            "    pip install pyserial\n\nThen restart the hub.")
+        return
+    if _serial_win is not None and _serial_win.alive():
+        _serial_win.win.deiconify()
+        _serial_win.win.lift()
+        return
+    _serial_win = SerialWindow(root, cfg)
+
+
+class SerialWindow:
+    def __init__(self, root, cfg: dict):
+        import tkinter as tk
+        from tkinter import ttk, scrolledtext
+        self.tk, self.cfg = tk, cfg
+        self.link = SerialLink()
+        self.history = []            # (time, kind, text); kind "line" (from the node) or "sys"
+        self.want_open = False       # the user opened the port (auto-reconnect only then)
+        self.last_try = 0.0
+        self.cmd_hist, self.cmd_pos = [], 0
+        self.state_txt = None
+
+        self.win = win = tk.Toplevel(root)
+        win.title("MeshCom node - USB serial console")
+        win.geometry("900x520")
+        win.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        top = ttk.Frame(win, padding=4)
+        top.pack(fill="x")
+        ttk.Label(top, text="Port:").pack(side="left")
+        self.port_cb = ttk.Combobox(top, width=40)
+        self.port_cb.pack(side="left", padx=4)
+        ttk.Button(top, text="Refresh", width=8, command=self.refresh_ports).pack(side="left")
+        ttk.Label(top, text="Baud:").pack(side="left", padx=(10, 2))
+        self.baud_cb = ttk.Combobox(top, width=8, state="readonly", values=SERIAL_BAUDS)
+        self.baud_cb.set(str(cfg.get("com_baud", 115200)) if str(cfg.get("com_baud", 115200)) in SERIAL_BAUDS
+                         else "115200")
+        self.baud_cb.pack(side="left")
+        self.open_btn = ttk.Button(top, text="Open", width=8, command=self.toggle_open)
+        self.open_btn.pack(side="left", padx=8)
+        self.state_lbl = ttk.Label(top, text="closed", foreground="#b00020")
+        self.state_lbl.pack(side="left")
+
+        opts = ttk.Frame(win, padding=(4, 0))
+        opts.pack(fill="x")
+        self.v_scroll = tk.BooleanVar(value=True)
+        self.v_time = tk.BooleanVar(value=True)
+        self.v_prefix = tk.BooleanVar(value=cfg.get("com_prefix", True))
+        self.v_reconnect = tk.BooleanVar(value=cfg.get("com_reconnect", True))
+        self.v_pause = tk.BooleanVar(value=False)
+        for text, var in (("Autoscroll", self.v_scroll), ("Time", self.v_time), ("Pause", self.v_pause)):
+            tk.Checkbutton(opts, text=text, variable=var).pack(side="left")
+        tk.Checkbutton(opts, text="Add '--' to commands", variable=self.v_prefix,
+                       command=self.save_opts).pack(side="left", padx=(8, 0))
+        tk.Checkbutton(opts, text="Reconnect", variable=self.v_reconnect,
+                       command=self.save_opts).pack(side="left")
+        ttk.Button(opts, text="Clear", width=6, command=self.clear).pack(side="right", padx=2)
+        ttk.Button(opts, text="Save log...", command=self.save_log).pack(side="right", padx=2)
+        self.v_filter = tk.StringVar()
+        ttk.Entry(opts, textvariable=self.v_filter, width=20).pack(side="right", padx=2)
+        ttk.Label(opts, text="Filter:").pack(side="right")
+
+        cmdbar = ttk.Frame(win, padding=4)
+        cmdbar.pack(side="bottom", fill="x")
+        ttk.Label(cmdbar, text="Command:").pack(side="left")
+        self.v_cmd = tk.StringVar()
+        entry = ttk.Entry(cmdbar, textvariable=self.v_cmd)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        entry.bind("<Return>", self.send)
+        entry.bind("<Up>", lambda _e: self.recall(-1))
+        entry.bind("<Down>", lambda _e: self.recall(1))
+        ttk.Button(cmdbar, text="Send", command=self.send).pack(side="left")
+        self.entry = entry
+
+        self.box = scrolledtext.ScrolledText(win, font=("Consolas", 10), wrap="none", state="disabled")
+        self.box.pack(fill="both", expand=True)
+        self.box.tag_config("sys", foreground="#b36b00")
+        self.box.tag_config("time", foreground="#999999")
+
+        for v in (self.v_time, self.v_filter, self.v_pause):
+            v.trace_add("write", lambda *_: self.refilter())
+        self.refresh_ports()
+        entry.focus_set()
+        self.poll()
+
+    def alive(self) -> bool:
+        try:
+            return bool(self.win.winfo_exists())
+        except Exception:
+            return False
+
+    # ---- port handling
+    def refresh_ports(self):
+        try:
+            ports = list_serial_ports()
+        except Exception as e:
+            self.sys(f"cannot list serial ports: {e}")
+            ports = []
+        self.port_cb["values"] = [label for _, label in ports]
+        cur = self.port_cb.get().split(" - ")[0].strip() or self.cfg.get("com_port", "")
+        match = next((label for dev, label in ports if dev == cur), None)
+        if match:
+            self.port_cb.set(match)
+        elif cur and not self.port_cb.get():
+            self.port_cb.set(cur)
+        elif not self.port_cb.get() and ports:
+            self.port_cb.set(ports[0][1])
+
+    def port_name(self) -> str:
+        return self.port_cb.get().split(" - ")[0].strip()
+
+    def toggle_open(self):
+        if self.link.is_open or self.want_open:
+            self.want_open = False
+            self.link.close()
+            self.sys(f"{self.link.port or 'port'} closed")
+            return
+        port = self.port_name()
+        if not port:
+            self.sys("choose a port first")
+            return
+        if self.try_open(port, verbose=True):
+            self.want_open = True
+            self.cfg.update(com_port=port, com_baud=int(self.baud_cb.get()))
+            save_config(self.cfg)
+
+    def try_open(self, port: str, verbose: bool) -> bool:
+        try:
+            self.link.open(port, int(self.baud_cb.get()))
+        except Exception as e:
+            if verbose:
+                msg = str(e)
+                hint = ""
+                if any(s in msg.lower() for s in ("permission", "denied", "zugriff", "busy", "(13")):
+                    hint = " - in use by another program (terminal, flasher, Arduino monitor)? On Linux: user needs group 'dialout'."
+                self.sys(f"cannot open {port}: {msg}{hint}")
+            return False
+        self.sys(f"{port} open at {self.baud_cb.get()} baud")
+        return True
+
+    def save_opts(self):
+        self.cfg.update(com_prefix=self.v_prefix.get(), com_reconnect=self.v_reconnect.get())
+        save_config(self.cfg)
+
+    # ---- input
+    def send(self, _e=None):
+        text = self.v_cmd.get().strip()
+        if not text:
+            return
+        if self.v_prefix.get() and text[0] not in "-:{":
+            text = "--" + text
+        if not self.link.is_open:
+            self.sys("port not open - nothing sent")
+            return
+        try:
+            self.link.write(text)
+        except Exception as e:
+            self.sys(f"send failed: {e}")
+            return
+        if not self.cmd_hist or self.cmd_hist[-1] != text:
+            self.cmd_hist.append(text)
+        self.cmd_pos = len(self.cmd_hist)
+        self.v_cmd.set("")
+
+    def recall(self, step: int):
+        if not self.cmd_hist:
+            return "break"
+        self.cmd_pos = max(0, min(len(self.cmd_hist), self.cmd_pos + step))
+        self.v_cmd.set(self.cmd_hist[self.cmd_pos] if self.cmd_pos < len(self.cmd_hist) else "")
+        self.entry.icursor("end")
+        return "break"
+
+    # ---- output
+    def sys(self, text: str):
+        self.add(("sys", time.strftime("%H:%M:%S"), text))
+
+    def add(self, item):
+        self.history.append(item)
+        del self.history[:-SERIAL_MAX_LINES]
+        if not self.v_pause.get():
+            self.render([item])
+            self.finish_render()
+
+    def visible(self, item) -> bool:
+        flt = self.v_filter.get().strip().lower()
+        return item[0] == "sys" or not flt or flt in item[2].lower()
+
+    def render(self, items):
+        box = self.box
+        box.config(state="normal")
+        for kind, ts, text in items:
+            if not self.visible((kind, ts, text)):
+                continue
+            if self.v_time.get():
+                box.insert("end", ts + " ", "time")
+            box.insert("end", text + "\n", "sys" if kind == "sys" else ())
+        box.config(state="disabled")
+
+    def finish_render(self):
+        n = int(self.box.index("end-1c").split(".")[0])
+        if n > SERIAL_MAX_LINES:
+            self.box.config(state="normal")
+            self.box.delete("1.0", f"{n - SERIAL_MAX_LINES + 1}.0")
+            self.box.config(state="disabled")
+        if self.v_scroll.get():
+            self.box.see("end")
+
+    def refilter(self):
+        if self.v_pause.get():
+            return
+        self.box.config(state="normal")
+        self.box.delete("1.0", "end")
+        self.box.config(state="disabled")
+        self.render(self.history)
+        self.finish_render()
+
+    def clear(self):
+        self.history.clear()
+        self.refilter()
+
+    def save_log(self):
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(parent=self.win, defaultextension=".txt",
+                                            initialfile=time.strftime("node-serial-%Y%m%d-%H%M%S.txt"))
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                for kind, ts, text in self.history:
+                    f.write(f"{ts} {text}\n")
+        except OSError as e:
+            self.sys(f"cannot save log: {e}")
+
+    def poll(self):
+        if not self.alive():
+            return
+        new = []
+        try:
+            while len(new) < 500:                       # keep the window responsive during a debug flood
+                kind, ts, text = self.link.q.get_nowait()
+                if kind == "lost":
+                    new.append(("sys", ts, f"connection lost: {text}"))
+                else:
+                    new.append((kind, ts, text))
+        except queue.Empty:
+            pass
+        if new:
+            self.history.extend(new)
+            del self.history[:-SERIAL_MAX_LINES]
+            if not self.v_pause.get():
+                self.render(new)
+                self.finish_render()
+        # the node reboots / the cable is replugged: the port comes back, so try again every 2 s
+        if (self.want_open and not self.link.is_open and self.v_reconnect.get()
+                and time.monotonic() - self.last_try > 2.0):
+            self.last_try = time.monotonic()
+            self.try_open(self.port_name() or self.link.port or "", verbose=False)
+        is_open = self.link.is_open
+        txt = f"open ({self.link.port})" if is_open else ("reconnecting..." if self.want_open and
+                                                          self.v_reconnect.get() else "closed")
+        if txt != self.state_txt:
+            self.state_txt = txt
+            self.state_lbl.config(text=txt, foreground="#0a7d28" if is_open else "#b00020")
+            self.open_btn.config(text="Close" if (is_open or self.want_open) else "Open")
+        self.win.after(100, self.poll)
+
+    def on_close(self):
+        self.want_open = False
+        self.link.close()
+        self.win.destroy()
 
 
 # ---- node settings dialog + XML import/export -------------------------------------------------------------

@@ -59,6 +59,11 @@ because the node must not join your network. Notes:
   messages, positions, acks and MHeard, command line, switch buttons for *GPS*, *Track* and *Display* (plus *Wake* and *Beep*, shown only when the firmware reports them; *Beep* is T114 only) that show the node's state (green = on, grey = off,
   ? = unknown) and toggle it on click, plus *Send position*, *Info* and *Reboot* (asks first)
 - Settings dialog (`Settings...` button): edit callsign, name, APRS comment/symbol, groups, position, TX power, UTC offset, max hop, gateway/mesh/via and the GPS/Track/Display/Message-wake/Beeper switches plus the hub's own ports, load them from the node, apply only what changed, and import/export everything as XML (`meshcom-node-config`). Console password is never exported.
+- **USB serial console** (`USB console...` button, needs `pyserial`): a terminal window for the node's USB serial port (COM / `ttyACM`), independent of the BLE link.
+  Type a command, see everything the node prints on USB (`--help`, `--info`, debug output, ...). Port and baud rate are picked in the window (Bluetooth serial ports are hidden),
+  command history (↑/↓), filter, pause, clear, save log, automatic reconnect after a node reboot or re-plugging the cable. The firmware echoes what you type, so there is no local echo.
+  `--` is added to commands automatically (switch it off to send raw lines such as `::text` or `{...}`). Passwords typed here show up in the echo.
+  Only one program can hold the port: close other terminals and flashers first (and never open it at 1200 baud, that reboots an nRF52 into its bootloader).
 - Status bar: battery symbol with level, GPS state, satellites (bar graph), own position and sensor values
 - The node's own position and, if it has sensors, its own telemetry are passed to WebDesk (`src_type: "node"`)
 - Both UDP ports are visible and editable in the window without a restart: **UDP port** (where the hub listens,
@@ -69,7 +74,7 @@ because the node must not join your network. Notes:
 ## Requirements
 
 - Python 3.10+
-- `pip install -r requirements.txt` (only `bleak`)
+- `pip install -r requirements.txt` (`bleak`, and `pyserial` for the optional USB console window)
 - A Bluetooth LE adapter. On Linux/Raspberry Pi BlueZ must be running; for the monitor window
   `sudo apt install python3-tk`
 - A MeshCom node with BLE, firmware 4.40a (other 4.x versions are untested)
@@ -153,7 +158,8 @@ That file contains the PIN in plain text and is git-ignored.
 ## Limitations
 
 - **Console output:** the firmware sends only some command replies over BLE. `--help`, `--info`
-  and most text output go to the USB serial port only, so they do not appear in the NET console.
+  and most text output go to the USB serial port only, so they do not appear in the NET console
+  (the **USB console** window shows them if the node is plugged in).
   The hub answers `--help` itself with a short list and this hint.
   `--mheard` is answered by the hub from the MH frames; it has **no positions** (`lat/lon/alt = NA`).
 - RSSI/SNR of messages and positions come from the last MHeard entry of that station (0 if unknown);
