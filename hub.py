@@ -196,9 +196,11 @@ class Hub:
         self.status = {}      # TYP -> last JSON status frame from the node (I, SN, SE, G, W, ...)
         self.status_ts = {}   # TYP -> time.monotonic() when received
         self.own_pos_sent = None  # (lat, lon, monotonic) of the last own position given to WebDesk
+        self.ble_rssi = None      # (dBm, time.monotonic()) of the last advertisement of the selected node
 
     def reset_node_data(self):
         """Forget everything learned from the node (switches, settings, call, firmware, battery, MHeard)."""
+        self.ble_rssi = None
         self.status.clear()
         self.status_ts.clear()
         self.mh.clear()
@@ -801,7 +803,13 @@ class Hub:
             try:
                 # Scan for the node first: this refreshes Windows' device cache (a plain connect to a stale
                 # address often fails) and waits until the node advertises again after a disconnect.
-                dev = await self.guarded(addr, BleakScanner.find_device_by_address(addr, timeout=10.0))
+                def is_node(d, ad):
+                    if d.address.upper() != addr.upper():
+                        return False
+                    self.ble_rssi = (ad.rssi, time.monotonic())
+                    return True
+
+                dev = await self.guarded(addr, BleakScanner.find_device_by_filter(is_node, timeout=10.0))
                 if self.target == addr:
                     if dev is None:
                         emit("SYS", "Node not seen - out of range, or still connected to the phone app?")
@@ -824,11 +832,13 @@ class Hub:
                             self.status.clear()
                             self.status_ts.clear()
                             refresher = asyncio.ensure_future(self.refresh_status())
+                            rssi_task = asyncio.ensure_future(self.watch_rssi(addr))
                             try:
                                 while client.is_connected and self.target == addr:
                                     await asyncio.sleep(0.5)
                             finally:
                                 refresher.cancel()
+                                rssi_task.cancel()
             except Exception as e:  # reconnect loop
                 emit("SYS", f"BLE {e!r}")
             finally:
@@ -849,6 +859,21 @@ class Hub:
                 emit("SYS", "BLE disconnected")
                 self.set_state("disconnected")
                 await asyncio.sleep(2)   # give the node time to release the link before the next connect
+
+    async def watch_rssi(self, addr):
+        """Keep the BLE signal strength of the connected node up to date from its advertisements (if it
+        still sends any while connected; otherwise the value from connect time stays)."""
+        def cb(d, ad):
+            if d.address.upper() == addr.upper():
+                self.ble_rssi = (ad.rssi, time.monotonic())
+        try:
+            async with BleakScanner(detection_callback=cb):
+                while True:
+                    await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            emit("SYS", f"BLE signal strength not available while connected: {e!r}")
 
     async def guarded(self, addr, coro):
         """Run coro, but give up (and return None) as soon as the user picks another target, so a
@@ -968,9 +993,29 @@ def run_gui(hub: "Hub", cfg: dict):
     batt_canvas.pack(side="left", padx=(0, 6))
     sat_canvas = tk.Canvas(status_frame, width=96, height=16, highlightthickness=0, bd=0)
     sat_canvas.pack(side="right", padx=(6, 0))
+    ble_canvas = tk.Canvas(status_frame, width=112, height=16, highlightthickness=0, bd=0)
+    ble_canvas.pack(side="right", padx=(6, 6))
     status_bar = ttk.Label(status_frame, text="no node data yet", anchor="w")
     status_bar.pack(side="left", fill="x", expand=True)
-    batt_state = {"pct": "unset", "sat": "unset"}
+    batt_state = {"pct": "unset", "sat": "unset", "ble": "unset"}
+
+    def draw_ble(dbm, stale):
+        """BLE signal strength: label, 5 rising bars and the dBm value. Green / amber / red by level,
+        grey when the value is old (a connected node often stops advertising, so it may be from connect time)."""
+        c = ble_canvas
+        c.delete("all")
+        c.config(bg=str(root.cget("bg")))
+        if dbm is None:
+            lvl, col = 0, "#9e9e9e"
+        else:
+            lvl = 5 if dbm >= -60 else 4 if dbm >= -70 else 3 if dbm >= -80 else 2 if dbm >= -90 else 1
+            col = "#9e9e9e" if stale else "#2e9e46" if lvl >= 4 else "#e0a000" if lvl >= 2 else "#c62828"
+        c.create_text(1, 8, text="BLE", anchor="w", fill=col, font=("Segoe UI", -11, "bold"))
+        for i in range(5):
+            h = 5 + 2 * i
+            x = 28 + i * 5
+            c.create_rectangle(x, 15 - h, x + 3, 15, outline="", fill=col if i < lvl else "#d0d0d0")
+        c.create_text(56, 8, text="" if dbm is None else f"{dbm} dBm", anchor="w", fill=col, font=("Segoe UI", -11))
 
     def draw_sats(sat, fix):
         """Satellite bars: one bar per satellite (max 16), green with a fix, amber without."""
@@ -1166,7 +1211,7 @@ def run_gui(hub: "Hub", cfg: dict):
                 b.config(text=f"{label}: off", bg="#e8e8e8" if dim else "#d0d0d0",
                          fg="#888888" if dim else "black", activebackground="#d0d0d0")
 
-    for label, c in (("Send position", "--sendpos"), ("Info", "--info")):
+    for label, c in (("Send position", "--sendpos"), ("Send telemetry", "--sendtele"), ("Info", "--info")):
         ttk.Button(cmdbar, text=label, command=lambda c=c: run_cmd(c)).pack(side="left", padx=2)
     ttk.Button(cmdbar, text="Reboot", command=do_reboot).pack(side="left", padx=2)
 
@@ -1185,6 +1230,24 @@ def run_gui(hub: "Hub", cfg: dict):
 
     scan_btn.config(command=do_scan)
     conn_btn.config(command=do_connect)
+
+    def on_node_selected(_e=None):
+        """Picking another node while connected (or connecting / retrying): drop the old link and
+        connect to the new node. The hub loop notices the changed target and disconnects by itself."""
+        new = devs.get(combo.get())
+        if not hub.target or not new or new == hub.target:
+            return
+        try:
+            hub.pin = int(pin_var.get() or 0)
+        except ValueError:
+            emit("SYS", "PIN must be a number")
+            return
+        emit("SYS", f"Switching node: disconnecting, then connecting to {combo.get()}")
+        save_cfg()
+        hub.set_target(new)
+        conn_btn.config(text="Disconnect")
+
+    combo.bind("<<ComboboxSelected>>", on_node_selected)
 
     def on_scan(res):
         keep_addr = devs.get(combo.get())
@@ -1235,6 +1298,11 @@ def run_gui(hub: "Hub", cfg: dict):
         if batt_state["sat"] != satkey:
             batt_state["sat"] = satkey
             draw_sats(*satkey)
+        br = hub.ble_rssi
+        blekey = (None, False) if br is None else (br[0], time.monotonic() - br[1] >= 30)
+        if batt_state["ble"] != blekey:
+            batt_state["ble"] = blekey
+            draw_ble(*blekey)
         pct = (hub.status.get("I") or {}).get("BATP")
         if batt_state["pct"] != pct:
             batt_state["pct"] = pct
