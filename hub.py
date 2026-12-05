@@ -30,6 +30,14 @@ import time
 
 from bleak import BleakClient, BleakScanner
 
+__version__ = "1.0.0"
+BUILD_DATE = "2026-12-05"
+GITHUB_URL = "https://github.com/DH1FR/MeshComUDPBluetoothHub"
+RELEASES_URL = GITHUB_URL + "/releases/latest"
+WEBDESK_URL = "https://github.com/DH1FR/MeshcomWebDesk"
+MESHCOM_URL = "https://icssw.org/meshcom/"
+PAYPAL_URL = "https://paypal.me/DH1FR"
+
 # Nordic UART Service (Bluefruit BLEUart)
 NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # phone -> node (write)
 NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # node -> phone (notify)
@@ -902,8 +910,10 @@ def run_gui(hub: "Hub", cfg: dict):
     from tkinter import ttk, scrolledtext
 
     root = tk.Tk()
-    root.title("MeshCom BLE <-> UDP Hub")
-    root.geometry("1300x560")
+    root.title(f"MeshCom BLE <-> UDP Hub v{__version__}")
+    # default size, but never larger than the screen (small PC displays); the rows below wrap or shrink
+    root.geometry(f"{min(1000, root.winfo_screenwidth() - 60)}x{min(620, root.winfo_screenheight() - 120)}")
+    root.minsize(720, 380)
 
     # --- connection bar
     top = ttk.Frame(root, padding=4)
@@ -925,9 +935,11 @@ def run_gui(hub: "Hub", cfg: dict):
     conn_btn.pack(side="left", padx=8)
     state_lbl = ttk.Label(top, text="disconnected", foreground="#b00020")
     state_lbl.pack(side="left", padx=4)
-    ttk.Label(top, text="UDP port:").pack(side="left", padx=(10, 2))
+    top2 = ttk.Frame(root, padding=(4, 0, 4, 4))     # second row: UDP port, WebDesk address, contact
+    top2.pack(fill="x")
+    ttk.Label(top2, text="UDP port:").pack(side="left", padx=(10, 2))
     udp_var = tk.StringVar(value=str(hub.args.udp_port))
-    udp_entry = ttk.Entry(top, textvariable=udp_var, width=6)
+    udp_entry = ttk.Entry(top2, textvariable=udp_var, width=6)
     udp_entry.pack(side="left")
 
     def apply_udp_port(_e=None):
@@ -943,10 +955,10 @@ def run_gui(hub: "Hub", cfg: dict):
             asyncio.run_coroutine_threadsafe(hub.rebind_udp(port), hub.loop)
 
     udp_entry.bind("<Return>", apply_udp_port)
-    ttk.Button(top, text="Set", width=4, command=apply_udp_port).pack(side="left", padx=(2, 0))
-    ttk.Label(top, text="WebDesk:").pack(side="left", padx=(12, 2))
+    ttk.Button(top2, text="Set", width=4, command=apply_udp_port).pack(side="left", padx=(2, 0))
+    ttk.Label(top2, text="WebDesk:").pack(side="left", padx=(12, 2))
     peer_var = tk.StringVar()
-    peer_entry = ttk.Entry(top, textvariable=peer_var, width=17)
+    peer_entry = ttk.Entry(top2, textvariable=peer_var, width=17)
     peer_entry.pack(side="left")
     peer_shown = {"v": None}
 
@@ -974,8 +986,8 @@ def run_gui(hub: "Hub", cfg: dict):
             return False
 
     peer_entry.bind("<Return>", apply_peer)
-    ttk.Button(top, text="Set", width=4, command=apply_peer).pack(side="left", padx=(2, 0))
-    wd_lbl = ttk.Label(top, text="no contact", foreground="#b00020")
+    ttk.Button(top2, text="Set", width=4, command=apply_peer).pack(side="left", padx=(2, 0))
+    wd_lbl = ttk.Label(top2, text="no contact", foreground="#b00020")
     wd_lbl.pack(side="left", padx=12)
 
     # --- filters
@@ -989,14 +1001,20 @@ def run_gui(hub: "Hub", cfg: dict):
         tk.Checkbutton(bar, text=k, variable=v, fg=COLORS[k]).pack(side="left")
     status_frame = ttk.Frame(root, relief="sunken", padding=(6, 2))
     status_frame.pack(side="bottom", fill="x")
-    batt_canvas = tk.Canvas(status_frame, width=34, height=16, highlightthickness=0, bd=0)
+    line1 = ttk.Frame(status_frame)
+    line1.pack(fill="x")
+    ind_frame = ttk.Frame(status_frame)       # switches and the BLE / GPS indicators, right-aligned
+    ind_frame.pack(fill="x")
+    batt_canvas = tk.Canvas(line1, width=34, height=16, highlightthickness=0, bd=0)
     batt_canvas.pack(side="left", padx=(0, 6))
-    sat_canvas = tk.Canvas(status_frame, width=96, height=16, highlightthickness=0, bd=0)
+    sat_canvas = tk.Canvas(ind_frame, width=96, height=16, highlightthickness=0, bd=0)
     sat_canvas.pack(side="right", padx=(6, 0))
-    ble_canvas = tk.Canvas(status_frame, width=112, height=16, highlightthickness=0, bd=0)
+    ble_canvas = tk.Canvas(ind_frame, width=112, height=16, highlightthickness=0, bd=0)
     ble_canvas.pack(side="right", padx=(6, 6))
-    status_bar = ttk.Label(status_frame, text="no node data yet", anchor="w")
+    status_bar = ttk.Label(line1, text="no node data yet", anchor="w", justify="left")
     status_bar.pack(side="left", fill="x", expand=True)
+    # the text wraps to the window width instead of forcing the window wider
+    status_bar.bind("<Configure>", lambda e: status_bar.config(wraplength=max(100, e.width - 4)))
     batt_state = {"pct": "unset", "sat": "unset", "ble": "unset"}
 
     def draw_ble(dbm, stale):
@@ -1120,9 +1138,13 @@ def run_gui(hub: "Hub", cfg: dict):
             return
         asyncio.run_coroutine_threadsafe(hub.command(text), hub.loop)
 
-    ttk.Label(cmdbar, text="Command:").pack(side="left")
+    cmd1 = ttk.Frame(cmdbar)
+    cmd1.pack(fill="x")
+    cmd2 = ttk.Frame(cmdbar)
+    cmd2.pack(fill="x", pady=(4, 0))
+    ttk.Label(cmd1, text="Command:").pack(side="left")
     cmd_var = tk.StringVar()
-    cmd_entry = ttk.Entry(cmdbar, textvariable=cmd_var)
+    cmd_entry = ttk.Entry(cmd1, textvariable=cmd_var)
     cmd_entry.pack(side="left", fill="x", expand=True, padx=4)
 
     def send_entry(_e=None):
@@ -1130,7 +1152,7 @@ def run_gui(hub: "Hub", cfg: dict):
         cmd_var.set("")
 
     cmd_entry.bind("<Return>", send_entry)
-    ttk.Button(cmdbar, text="Send", command=send_entry).pack(side="left")
+    ttk.Button(cmd1, text="Send", command=send_entry).pack(side="left")
     def do_reboot():
         from tkinter import messagebox
         if messagebox.askyesno("Reboot node", "Restart the node now? The Bluetooth connection drops "
@@ -1151,17 +1173,17 @@ def run_gui(hub: "Hub", cfg: dict):
     # right, so GPS ends up leftmost
     sw_font = ("Segoe UI", -11)
     for name, label in (("display", "Display"), ("track", "Track"), ("gps", "GPS")):
-        b = tk.Button(status_frame, text=f"{label}: ?", width=10, relief="raised", font=sw_font,
+        b = tk.Button(ind_frame, text=f"{label}: ?", width=10, relief="raised", font=sw_font,
                       bd=1, padx=2, pady=0, command=lambda n=name: toggle(n))
         b.pack(side="right", padx=2)
         toggles[name] = (b, label, "unset")
 
     # "Message wake": only for firmware that reports MSGWAKE; hidden otherwise, dimmed (not blocked)
     # while the display is on, because the setting has no effect then
-    wake_b = tk.Button(status_frame, text="Wake: ?", width=10, relief="raised", font=sw_font,
+    wake_b = tk.Button(ind_frame, text="Wake: ?", width=10, relief="raised", font=sw_font,
                        bd=1, padx=2, pady=0, command=lambda: toggle("msgwake"))
     toggles["msgwake"] = (wake_b, "Wake", "unset")
-    beep_b = tk.Button(status_frame, text="Beep: ?", width=10, relief="raised", font=sw_font,
+    beep_b = tk.Button(ind_frame, text="Beep: ?", width=10, relief="raised", font=sw_font,
                       bd=1, padx=2, pady=0, command=lambda: toggle("beep"))
     toggles["beep"] = (beep_b, "Beep", "hidden")      # shown only when the node reports BEEP (T114)
     wake_tip = ("A received message turns on a display that is switched off.\n"
@@ -1212,8 +1234,8 @@ def run_gui(hub: "Hub", cfg: dict):
                          fg="#888888" if dim else "black", activebackground="#d0d0d0")
 
     for label, c in (("Send position", "--sendpos"), ("Send telemetry", "--sendtele"), ("Info", "--info")):
-        ttk.Button(cmdbar, text=label, command=lambda c=c: run_cmd(c)).pack(side="left", padx=2)
-    ttk.Button(cmdbar, text="Reboot", command=do_reboot).pack(side="left", padx=2)
+        ttk.Button(cmd2, text=label, command=lambda c=c: run_cmd(c)).pack(side="left", padx=2)
+    ttk.Button(cmd2, text="Reboot", command=do_reboot).pack(side="left", padx=2)
 
     def run_cmds(cmds):
         async def seq():
@@ -1223,10 +1245,11 @@ def run_gui(hub: "Hub", cfg: dict):
         if hub.loop is not None:
             asyncio.run_coroutine_threadsafe(seq(), hub.loop)
 
-    ttk.Button(cmdbar, text="Settings...",
+    ttk.Button(cmd2, text="Settings...",
                command=lambda: open_settings(root, hub, cfg, run_cmds)).pack(side="left", padx=2)
-    ttk.Button(cmdbar, text="USB console...",
+    ttk.Button(cmd2, text="USB console...",
                command=lambda: open_serial_window(root, cfg)).pack(side="left", padx=2)
+    ttk.Button(cmd2, text="About...", command=lambda: open_about_window(root)).pack(side="right", padx=2)
 
     scan_btn.config(command=do_scan)
     conn_btn.config(command=do_connect)
@@ -1428,6 +1451,64 @@ class SerialLink:
                 ser.close()
             except Exception:
                 pass
+
+
+_about_win = None
+
+
+def open_about_window(root):
+    """Open (or raise) the About window: version, download, links and the coffee donation."""
+    global _about_win
+    import tkinter as tk
+    import webbrowser
+    from tkinter import ttk
+    if _about_win is not None and _about_win.winfo_exists():
+        _about_win.deiconify()
+        _about_win.lift()
+        return
+    win = _about_win = tk.Toplevel(root)
+    win.title("About - MeshCom UDP Bluetooth Hub")
+    win.resizable(False, False)
+    win.transient(root)
+    wrap = 400
+    body = ttk.Frame(win, padding=(24, 18))
+    body.pack(fill="both", expand=True)
+
+    def label(text, font=None, pady=(0, 0), fg=None):
+        tk.Label(body, text=text, font=font, fg=fg, wraplength=wrap, justify="center",
+                 bg=str(win.cget("bg"))).pack(pady=pady)
+
+    def link(text, url):
+        b = tk.Label(body, text=text, fg="#0b5cad", cursor="hand2", font=("Segoe UI", 10, "underline"),
+                     bg=str(win.cget("bg")))
+        b.pack(pady=1)
+        b.bind("<Button-1>", lambda _e: webbrowser.open(url))
+
+    label("MeshCom UDP Bluetooth Hub", ("Segoe UI", 15, "bold"))
+    label("BLE ↔ ext-UDP bridge for MeshcomWebDesk", ("Segoe UI", 10), fg="#555555")
+    label(f"Version {__version__}", ("Segoe UI", 11, "bold"), pady=(8, 0))
+    label(f"Build {BUILD_DATE}", ("Segoe UI", 9), fg="#777777")
+    ttk.Separator(body).pack(fill="x", pady=10)
+    label("Connects a MeshCom node over Bluetooth LE and presents it to MeshcomWebDesk "
+          "as a node with the ext-UDP interface and the NET console.", ("Segoe UI", 10))
+    label("© Ralf Altenbrand (DH1FR)  ·  dh1fr@darc.de", ("Segoe UI", 10), pady=(8, 0))
+    label("Free for licensed radio amateurs, use at your own risk (see LICENSE).",
+          ("Segoe UI", 9), fg="#777777")
+    ttk.Separator(body).pack(fill="x", pady=10)
+    link("⬇ Download the latest release", RELEASES_URL)
+    link("GitHub repository", GITHUB_URL)
+    link("MeshcomWebDesk", WEBDESK_URL)
+    link("MeshCom project", MESHCOM_URL)
+    ttk.Separator(body).pack(fill="x", pady=10)
+    label("💛 Do you like my work? Buy me a coffee!", ("Segoe UI", 10, "bold"))
+    tk.Button(body, text="PayPal · paypal.me/DH1FR", bg="#003087", fg="white", activebackground="#00206a",
+              activeforeground="white", relief="flat", padx=14, pady=4, cursor="hand2",
+              command=lambda: webbrowser.open(PAYPAL_URL)).pack(pady=(6, 0))
+    ttk.Button(body, text="Close", command=win.destroy).pack(pady=(14, 0))
+    win.update_idletasks()
+    x = root.winfo_rootx() + max(0, (root.winfo_width() - win.winfo_width()) // 2)
+    y = root.winfo_rooty() + max(0, (root.winfo_height() - win.winfo_height()) // 3)
+    win.geometry(f"+{x}+{y}")
 
 
 _serial_win = None

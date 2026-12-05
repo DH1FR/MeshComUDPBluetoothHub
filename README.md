@@ -58,6 +58,8 @@ because the node must not join your network. Notes:
 - Optional monitor window (`--gui`): pick the node from a list of nearby nodes, live view of
   messages, positions, acks and MHeard, command line, switch buttons for *GPS*, *Track* and *Display* (plus *Wake* and *Beep*, shown only when the firmware reports them; *Beep* is T114 only) that show the node's state (green = on, grey = off,
   ? = unknown) and toggle it on click, plus *Send position*, *Send telemetry*, *Info* and *Reboot* (asks first)
+- The window fits small screens (default 1000x620, minimum 720x380): controls sit in rows and the status text wraps. Signal strength of the node's Bluetooth link (BLE bars) is shown in the status bar; picking another node while connected switches over by itself.
+- **About window** (`About...` button): version, link to the latest release, GitHub and a PayPal coffee button.
 - Settings dialog (`Settings...` button): edit callsign, name, APRS comment/symbol, groups, position, TX power, UTC offset, max hop, gateway/mesh/via and the GPS/Track/Display/Message-wake/Beeper switches plus the hub's own ports, load them from the node, apply only what changed, and import/export everything as XML (`meshcom-node-config`). Console password is never exported.
 - **USB serial console** (`USB console...` button, needs `pyserial`): a terminal window for the node's USB serial port (COM / `ttyACM`), independent of the BLE link.
   Type a command, see everything the node prints on USB (`--help`, `--info`, debug output, ...). Port and baud rate are picked in the window (Bluetooth serial ports are hidden),

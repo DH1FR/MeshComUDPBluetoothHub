@@ -57,6 +57,8 @@ Node nicht ins eigene Netz soll. Hinweise:
 - Optionales Monitor-Fenster (`--gui`): Node aus einer Liste der Nodes in der Nähe wählen, Live-Anzeige von
   Nachrichten, Positionen, Quittungen und MHeard, Befehlszeile, Schalter für *GPS*, *Track* und *Display* (dazu *Wake* und *Beep*, nur wenn die Firmware sie meldet; *Beep* nur T114), die den Zustand des Nodes zeigen (grün = an, grau = aus,
   ? = unbekannt) und per Klick umschalten, dazu *Position senden*, *Telemetrie senden*, *Info* und *Reboot* (fragt vorher nach)
+- Das Fenster passt auf kleine Bildschirme (Standard 1000x620, Minimum 720x380): Bedienelemente stehen in Zeilen, der Statustext bricht um. Die Signalstärke der Bluetooth-Verbindung (BLE-Balken) steht in der Statuszeile; wer einen anderen Node wählt, während er verbunden ist, wird automatisch umgeschaltet.
+- **Info-Fenster** (Button `About...`): Version, Link zum neuesten Release, GitHub und ein PayPal-Kaffee-Button.
 - Einstellungsdialog (Button `Settings...`): Rufzeichen, Name, APRS-Kommentar/-Symbol, Gruppen, Position, Sendeleistung, UTC-Offset, Max-Hop, Gateway/Mesh/Via und die Schalter GPS/Track/Display/Message-Wake/Beeper sowie die Hub-Ports bearbeiten, vom Node lesen, nur Änderungen senden und alles als XML (`meshcom-node-config`) importieren/exportieren. Das Konsolen-Passwort wird nie exportiert.
 - **USB-Konsole** (Button `USB console...`, braucht `pyserial`): Terminalfenster für die serielle USB-Schnittstelle des Nodes (COM / `ttyACM`), unabhängig von der BLE-Verbindung.
   Befehl eintippen und alles sehen, was der Node über USB ausgibt (`--help`, `--info`, Debug-Ausgaben, ...). Port und Baudrate wählst du im Fenster (Bluetooth-Ports werden ausgeblendet),
