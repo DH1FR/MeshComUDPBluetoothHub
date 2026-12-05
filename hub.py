@@ -1371,6 +1371,9 @@ def run_gui(hub: "Hub", cfg: dict):
         scan_btn.state(["!disabled"])
 
     def poll():
+        # follow the log only while the view is at the end; scrolled up = reading, so leave it alone
+        follow = box.yview()[1] >= 0.999
+        added = False
         try:
             while True:
                 it = ui_queue.get_nowait()
@@ -1397,9 +1400,11 @@ def run_gui(hub: "Hub", cfg: dict):
                     history.append(it)
                     del history[:-5000]
                     render(it)
-                    box.see("end")
+                    added = True
         except queue.Empty:
             pass
+        if added and follow:
+            box.see("end")
         lat = update_info["latest"]
         if (lat and lat["label"]) != upd_shown["v"]:
             upd_shown["v"] = lat and lat["label"]
@@ -2113,8 +2118,12 @@ class SerialWindow:
         self.history.append(item)
         del self.history[:-SERIAL_MAX_LINES]
         if not self.v_pause.get():
+            follow = self.at_bottom()
             self.render([item])
-            self.finish_render()
+            self.finish_render(follow)
+
+    def at_bottom(self) -> bool:
+        return self.box.yview()[1] >= 0.999
 
     def visible(self, item) -> bool:
         flt = self.v_filter.get().strip().lower()
@@ -2132,13 +2141,13 @@ class SerialWindow:
             box.insert("end", text + "\n", tag or ())
         box.config(state="disabled")
 
-    def finish_render(self):
+    def finish_render(self, follow=True):
         n = int(self.box.index("end-1c").split(".")[0])
         if n > SERIAL_MAX_LINES:
             self.box.config(state="normal")
             self.box.delete("1.0", f"{n - SERIAL_MAX_LINES + 1}.0")
             self.box.config(state="disabled")
-        if self.v_scroll.get():
+        if self.v_scroll.get() and follow:       # scrolled up = reading: do not pull the view away
             self.box.see("end")
 
     def refilter(self):
@@ -2184,8 +2193,9 @@ class SerialWindow:
             self.history.extend(new)
             del self.history[:-SERIAL_MAX_LINES]
             if not self.v_pause.get():
+                follow = self.at_bottom()
                 self.render(new)
-                self.finish_render()
+                self.finish_render(follow)
         # the node reboots / the cable is replugged: the port comes back, so try again every 2 s
         if (self.want_open and not self.link.is_open and self.v_reconnect.get()
                 and time.monotonic() - self.last_try > 2.0):
