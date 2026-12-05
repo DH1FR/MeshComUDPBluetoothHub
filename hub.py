@@ -30,7 +30,7 @@ import time
 
 from bleak import BleakClient, BleakScanner
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 BUILD_DATE = "2026-12-05"
 GITHUB_URL = "https://github.com/DH1FR/MeshComUDPBluetoothHub"
 RELEASES_URL = GITHUB_URL + "/releases/latest"
@@ -905,6 +905,51 @@ COLORS = {"CMD": "#00838f", "POS": "#c2185b", "MSG": "#0a7d28", "ACK": "#0b5cad"
           "SYS": "#b36b00", "RAW": "#999999"}
 
 
+class CmdHistory:
+    """Up / Down in a command entry walks through the commands sent before (newest first). What was being
+    typed is kept as a draft and comes back when you go past the newest entry. The list is stored in the
+    config (cfg[key]) so it survives a restart."""
+    MAX = 50
+
+    def __init__(self, entry, var, cfg: dict, key: str):
+        self.var, self.cfg, self.key = var, cfg, key
+        self.items = [t for t in cfg.get(key, []) if isinstance(t, str)][-self.MAX:]
+        self.pos = len(self.items)
+        self.draft = ""
+        entry.bind("<Up>", lambda _e: self.step(-1))
+        entry.bind("<Down>", lambda _e: self.step(1))
+        entry.bind("<Escape>", lambda _e: self.reset(clear=True))
+        self.entry = entry
+
+    def add(self, text: str):
+        text = text.strip()
+        if text:
+            if text in self.items:
+                self.items.remove(text)           # no duplicates: the command moves to the newest position
+            self.items.append(text)
+            del self.items[:-self.MAX]
+            self.cfg[self.key] = list(self.items)
+            save_config(self.cfg)
+        self.reset()
+
+    def reset(self, clear=False):
+        self.pos = len(self.items)
+        self.draft = ""
+        if clear:
+            self.var.set("")
+        return "break"
+
+    def step(self, d: int):
+        if not self.items:
+            return "break"
+        if self.pos == len(self.items):
+            self.draft = self.var.get()            # remember what was being typed
+        self.pos = max(0, min(len(self.items), self.pos + d))
+        self.var.set(self.items[self.pos] if self.pos < len(self.items) else self.draft)
+        self.entry.icursor("end")
+        return "break"
+
+
 def run_gui(hub: "Hub", cfg: dict):
     """Optional monitor window (tkinter, stdlib): choose the node, see what it
     receives, independent of WebDesk."""
@@ -1149,8 +1194,12 @@ def run_gui(hub: "Hub", cfg: dict):
     cmd_entry = ttk.Entry(cmd1, textvariable=cmd_var)
     cmd_entry.pack(side="left", fill="x", expand=True, padx=4)
 
+    cmd_hist = CmdHistory(cmd_entry, cmd_var, cfg, "cmd_history")
+
     def send_entry(_e=None):
-        run_cmd(cmd_var.get())
+        text = cmd_var.get()
+        run_cmd(text)
+        cmd_hist.add(text)
         cmd_var.set("")
 
     cmd_entry.bind("<Return>", send_entry)
@@ -1763,6 +1812,26 @@ def open_serial_window(root, cfg: dict):
     _serial_win = SerialWindow(root, cfg)
 
 
+# colour rules for the node's USB output: first match wins (tag, regex); the colours are set in SerialWindow
+SERIAL_COLOUR_RULES = (
+    ("err", re.compile(r"\[(ERR|ERROR|FAIL)[^\]]*\]|\b(error|failed|failure|panic|assert\w*|fatal|exception)\b", re.I)),
+    ("warn", re.compile(r"\[MC-WARN\]|\b(warn(ing)?|timeout|timed out|suppressed|retry|retries)\b", re.I)),
+    ("cmd", re.compile(r"^\s*--\S")),                                        # echo of a typed command
+    ("rx", re.compile(r"\bRX\b|\[RX\]|\bRX-", re.I)),
+    ("tx", re.compile(r"\bTX\b|\[TX\]|\bTX-", re.I)),
+    ("pos", re.compile(r"\[POS[A-Z]*\]|\bPOSINFO\b|\bGPS\b|\bSATS?\b", re.I)),
+    ("mh", re.compile(r"\[(MH|NBR|MESH\w*|PATH|TOPO)\]", re.I)),
+    ("dbg", re.compile(r"\[(MC-DBG|INSTR[-\w]*|BATTPROBE|DISP|TFT|ANALOG)\]", re.I)),
+)
+
+
+def serial_tag(text: str):
+    for tag, rx in SERIAL_COLOUR_RULES:
+        if rx.search(text):
+            return tag
+    return None
+
+
 class SerialWindow:
     def __init__(self, root, cfg: dict):
         import tkinter as tk
@@ -1772,12 +1841,11 @@ class SerialWindow:
         self.history = []            # (time, kind, text); kind "line" (from the node) or "sys"
         self.want_open = False       # the user opened the port (auto-reconnect only then)
         self.last_try = 0.0
-        self.cmd_hist, self.cmd_pos = [], 0
         self.state_txt = None
 
         self.win = win = tk.Toplevel(root)
         win.title("MeshCom node - USB serial console")
-        win.geometry("900x520")
+        win.geometry(f"{min(960, win.winfo_screenwidth() - 60)}x520")
         win.protocol("WM_DELETE_WINDOW", self.on_close)
 
         top = ttk.Frame(win, padding=4)
@@ -1803,8 +1871,11 @@ class SerialWindow:
         self.v_prefix = tk.BooleanVar(value=cfg.get("com_prefix", True))
         self.v_reconnect = tk.BooleanVar(value=cfg.get("com_reconnect", True))
         self.v_pause = tk.BooleanVar(value=False)
+        self.v_colour = tk.BooleanVar(value=cfg.get("com_colour", True))
         for text, var in (("Autoscroll", self.v_scroll), ("Time", self.v_time), ("Pause", self.v_pause)):
             tk.Checkbutton(opts, text=text, variable=var).pack(side="left")
+        tk.Checkbutton(opts, text="Colour", variable=self.v_colour,
+                       command=lambda: (self.save_opts(), self.refilter())).pack(side="left", padx=(8, 0))
         tk.Checkbutton(opts, text="Add '--' to commands", variable=self.v_prefix,
                        command=self.save_opts).pack(side="left", padx=(8, 0))
         tk.Checkbutton(opts, text="Reconnect", variable=self.v_reconnect,
@@ -1822,8 +1893,7 @@ class SerialWindow:
         entry = ttk.Entry(cmdbar, textvariable=self.v_cmd)
         entry.pack(side="left", fill="x", expand=True, padx=4)
         entry.bind("<Return>", self.send)
-        entry.bind("<Up>", lambda _e: self.recall(-1))
-        entry.bind("<Down>", lambda _e: self.recall(1))
+        self.hist = CmdHistory(entry, self.v_cmd, cfg, "com_history")
         ttk.Button(cmdbar, text="Send", command=self.send).pack(side="left")
         self.entry = entry
 
@@ -1831,6 +1901,16 @@ class SerialWindow:
         self.box.pack(fill="both", expand=True)
         self.box.tag_config("sys", foreground="#b36b00")
         self.box.tag_config("time", foreground="#999999")
+        # node output colours (switch off with the "Colour" check box)
+        for tag, kw in (("err", {"foreground": "#c62828", "font": ("Consolas", 10, "bold")}),
+                        ("warn", {"foreground": "#b36b00"}),
+                        ("cmd", {"foreground": "#00838f", "font": ("Consolas", 10, "bold")}),
+                        ("rx", {"foreground": "#0a7d28"}),
+                        ("tx", {"foreground": "#0b5cad"}),
+                        ("pos", {"foreground": "#c2185b"}),
+                        ("mh", {"foreground": "#8a4fb3"}),
+                        ("dbg", {"foreground": "#8a8a8a"})):
+            self.box.tag_config(tag, **kw)
 
         for v in (self.v_time, self.v_filter, self.v_pause):
             v.trace_add("write", lambda *_: self.refilter())
@@ -1894,7 +1974,8 @@ class SerialWindow:
         return True
 
     def save_opts(self):
-        self.cfg.update(com_prefix=self.v_prefix.get(), com_reconnect=self.v_reconnect.get())
+        self.cfg.update(com_prefix=self.v_prefix.get(), com_reconnect=self.v_reconnect.get(),
+                        com_colour=self.v_colour.get())
         save_config(self.cfg)
 
     # ---- input
@@ -1912,18 +1993,8 @@ class SerialWindow:
         except Exception as e:
             self.sys(f"send failed: {e}")
             return
-        if not self.cmd_hist or self.cmd_hist[-1] != text:
-            self.cmd_hist.append(text)
-        self.cmd_pos = len(self.cmd_hist)
+        self.hist.add(text)
         self.v_cmd.set("")
-
-    def recall(self, step: int):
-        if not self.cmd_hist:
-            return "break"
-        self.cmd_pos = max(0, min(len(self.cmd_hist), self.cmd_pos + step))
-        self.v_cmd.set(self.cmd_hist[self.cmd_pos] if self.cmd_pos < len(self.cmd_hist) else "")
-        self.entry.icursor("end")
-        return "break"
 
     # ---- output
     def sys(self, text: str):
@@ -1948,7 +2019,8 @@ class SerialWindow:
                 continue
             if self.v_time.get():
                 box.insert("end", ts + " ", "time")
-            box.insert("end", text + "\n", "sys" if kind == "sys" else ())
+            tag = "sys" if kind == "sys" else (serial_tag(text) if self.v_colour.get() else None)
+            box.insert("end", text + "\n", tag or ())
         box.config(state="disabled")
 
     def finish_render(self):
