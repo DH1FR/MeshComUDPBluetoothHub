@@ -26,7 +26,7 @@ because the node must not join your network. Notes:
 
 - **Tested only with the Heltec T114** (firmware 4.40a). Other nodes use the same BLE protocol,
   so they should work, but that is an assumption.
-- Sensor telemetry of nodes that have sensors is forwarded to WebDesk, but untested (the T114 has none).
+- Sensor telemetry of nodes that have sensors is forwarded to WebDesk, but not yet verified with real sensors.
 - A node serves **one BLE client at a time**: while the hub is connected, the phone app cannot use the node.
 - The hub is **not an internet gateway**. Messages still go over LoRa to a gateway in range.
 
@@ -35,7 +35,7 @@ because the node must not join your network. Notes:
 
 ![Hub window](docs/screenshot.png)
 
-*The hub window: node, UDP port and WebDesk address on top, log in the middle, status bar with battery, GPS and satellites at the bottom (own position and a third-party position blacked out).*
+*The hub window: node, UDP port and WebDesk address on top, log in the middle, command line and buttons below it, status bar with battery, GPS, sensor values, the switches and the BLE signal strength at the bottom (own position and message texts of other stations blacked out).*
 
 ## Features
 
@@ -68,7 +68,7 @@ because the node must not join your network. Notes:
   colour-coded output (errors red, warnings amber, RX green, TX blue, positions pink, ...; switch off with *Colour*), command history (↑/↓, also saved across restarts), filter, pause, clear, save log, automatic reconnect after a node reboot or re-plugging the cable. The firmware echoes what you type, so there is no local echo.
   `--` is added to commands automatically (switch it off to send raw lines such as `::text` or `{...}`). Passwords typed here show up in the echo.
   Only one program can hold the port: close other terminals and flashers first (and never open it at 1200 baud, that reboots an nRF52 into its bootloader).
-- Status bar: battery symbol with level, GPS state, satellites (bar graph), own position and sensor values
+- Status bar: battery symbol with level, GPS state, own position and sensor values, the node's switches, BLE signal strength (bars) and satellites (bar graph)
 - The node's own position and, if it has sensors, its own telemetry are passed to WebDesk (`src_type: "node"`)
 - Both UDP ports are visible and editable in the window without a restart: **UDP port** (where the hub listens,
   WebDesk's "Device Port") and **WebDesk** (IP:port where the hub sends, WebDesk's "Listen Port")
@@ -94,7 +94,7 @@ irm https://raw.githubusercontent.com/DH1FR/MeshComUDPBluetoothHub/main/install.
 
 It installs to `%LOCALAPPDATA%\MeshComHub` (own virtual environment) and adds a Start menu entry and a desktop shortcut
 "MeshCom BLE UDP Hub". Options (download `install.ps1` and run it): `-InstallDir`, `-NoDesktopShortcut`,
-`-Start`, `-Uninstall`.
+`-Start`, `-Branch dev` (install the dev branch, which then also gets dev updates), `-Uninstall`.
 
 **Alternative without the one-liner** (e.g. if `raw.githubusercontent.com` is blocked): download the
 [zip of the repository](https://github.com/DH1FR/MeshComUDPBluetoothHub/archive/refs/heads/main.zip),
@@ -172,7 +172,7 @@ That file contains the PIN in plain text and is git-ignored.
   data (sky plot) over Bluetooth.
 - Telemetry from WebDesk to the node is not possible: the firmware accepts those values only on its own
   ext-UDP interface, and Bluetooth has no command to set them.
-- The node's own telemetry is implemented but untested: the T114 has no sensors.
+- The node's own telemetry is implemented, but its forwarding to WebDesk is not yet verified with real sensors.
 - One BLE client at a time (phone app **or** hub).
 - Tested with a Heltec T114, firmware 4.40a, Windows 11. Not yet tested on a Raspberry Pi.
 
