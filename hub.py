@@ -957,7 +957,8 @@ def run_gui(hub: "Hub", cfg: dict):
     from tkinter import ttk, scrolledtext
 
     root = tk.Tk()
-    root.title(f"MeshCom BLE <-> UDP Hub v{__version__}")
+    update_info["cfg"] = cfg
+    root.title(f"MeshCom BLE <-> UDP Hub v{version_text()}")
     # default size, but never larger than the screen (small PC displays); the rows below wrap or shrink
     root.geometry(f"{min(1000, root.winfo_screenwidth() - 60)}x{min(620, root.winfo_screenheight() - 120)}")
     root.minsize(720, 380)
@@ -1315,7 +1316,7 @@ def run_gui(hub: "Hub", cfg: dict):
             return
         notes = lat["notes"][:700] + ("..." if len(lat["notes"]) > 700 else "")
         if not messagebox.askyesno(
-                "Update", f"Install version {lat['label']} now? (you have {__version__})\n\n{notes}\n\n"
+                "Update", f"Install version {lat['label']} now? (you have {version_text()})\n\n{notes}\n\n"
                 "The hub restarts; the Bluetooth connection drops and reconnects by itself.\n"
                 "Your settings (hub_config.json) are kept."):
             return
@@ -1459,7 +1460,6 @@ def run_gui(hub: "Hub", cfg: dict):
                 emit("SYS", f"Hub stopped: {e!r}")
 
     threading.Thread(target=hub_thread, daemon=True).start()
-    update_info["cfg"] = cfg
     if cfg.get("check_updates", True):
         threading.Thread(target=update_loop, daemon=True).start()
     poll()
@@ -1621,6 +1621,13 @@ def update_channel(cfg=None) -> str:
     return "stable"
 
 
+def version_text() -> str:
+    """The version for display: "1.0.1", or "1.0.1-dev" when this hub comes from the dev branch."""
+    if update_info["channel"] is None:
+        update_info["channel"] = update_channel(update_info["cfg"])
+    return __version__ + ("-dev" if update_info["channel"] == "dev" else "")
+
+
 def http_get(url: str) -> bytes:
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": f"MeshComHub/{__version__}",
@@ -1668,7 +1675,7 @@ def check_dev():
     if not newer:
         return None
     ver = ".".join(map(str, rver)) if rver else __version__
-    return {"version": ver, "label": f"{ver} (dev {sha[:7]})", "channel": "dev", "sha": sha,
+    return {"version": ver, "label": f"{ver}-dev ({sha[:7]})", "channel": "dev", "sha": sha,
             "notes": (head.get("commit", {}).get("message") or "").strip(),
             "zip": f"{DEV_API}/zipball/{sha}", "url": GITHUB_URL + "/tree/dev"}
 
@@ -1845,9 +1852,7 @@ def open_about_window(root, on_update=None):
 
     label("MeshCom UDP Bluetooth Hub", ("Segoe UI", 15, "bold"))
     label("BLE ↔ ext-UDP bridge for MeshcomWebDesk", ("Segoe UI", 10), fg="#555555")
-    chan = update_info["channel"] or update_channel(update_info["cfg"])
-    label(f"Version {__version__}" + (" (dev build)" if chan == "dev" else ""), ("Segoe UI", 11, "bold"),
-          pady=(8, 0))
+    label(f"Version {version_text()}", ("Segoe UI", 11, "bold"), pady=(8, 0))
     label(f"Build {BUILD_DATE}", ("Segoe UI", 9), fg="#777777")
     upd_lbl = tk.Label(body, font=("Segoe UI", 9), wraplength=wrap, bg=str(win.cget("bg")))
     upd_lbl.pack(pady=(4, 0))
