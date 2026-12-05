@@ -37,6 +37,8 @@ RELEASES_URL = GITHUB_URL + "/releases/latest"
 WEBDESK_URL = "https://github.com/DH1FR/MeshcomWebDesk"
 MESHCOM_URL = "https://icssw.org/meshcom/"
 PAYPAL_URL = "https://paypal.me/DH1FR"
+RELEASE_API = "https://api.github.com/repos/DH1FR/MeshComUDPBluetoothHub/releases/latest"
+UPDATE_CHECK_EVERY = 6 * 3600       # seconds between automatic update checks
 
 # Nordic UART Service (Bluefruit BLEUart)
 NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # phone -> node (write)
@@ -1249,7 +1251,39 @@ def run_gui(hub: "Hub", cfg: dict):
                command=lambda: open_settings(root, hub, cfg, run_cmds)).pack(side="left", padx=2)
     ttk.Button(cmd2, text="USB console...",
                command=lambda: open_serial_window(root, cfg)).pack(side="left", padx=2)
-    ttk.Button(cmd2, text="About...", command=lambda: open_about_window(root)).pack(side="right", padx=2)
+    upd_b = tk.Button(cmd2, text="", bg="#2e9e46", fg="white", activebackground="#237a36", activeforeground="white",
+                      relief="flat", padx=10, pady=2, cursor="hand2", command=lambda: start_update())
+    upd_shown = {"v": None}
+
+    def start_update():
+        lat = update_info["latest"]
+        if not lat or update_info["busy"]:
+            return
+        from tkinter import messagebox
+        why = can_self_update()
+        if why:
+            messagebox.showinfo("Update", f"Version {lat['version']} is available.\n\n{why}\n\n{lat['url']}")
+            return
+        notes = lat["notes"][:700] + ("..." if len(lat["notes"]) > 700 else "")
+        if not messagebox.askyesno(
+                "Update", f"Install version {lat['version']} now? (you have {__version__})\n\n{notes}\n\n"
+                "The hub restarts; the Bluetooth connection drops and reconnects by itself.\n"
+                "Your settings (hub_config.json) are kept."):
+            return
+        update_info["busy"] = True
+        upd_b.config(state="disabled", text="Updating ...")
+
+        def work():
+            try:
+                v = install_update(lat, lambda t: emit("SYS", t))
+                ui_queue.put(("UPDATE", "", ("ok", v)))
+            except Exception as e:
+                ui_queue.put(("UPDATE", "", ("error", str(e))))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    ttk.Button(cmd2, text="About...",
+               command=lambda: open_about_window(root, start_update)).pack(side="right", padx=2)
 
     scan_btn.config(command=do_scan)
     conn_btn.config(command=do_connect)
@@ -1300,6 +1334,16 @@ def run_gui(hub: "Hub", cfg: dict):
                                      foreground="#0a7d28" if state["connected"] else "#b00020")
                     if not hub.target:
                         conn_btn.config(text="Connect")
+                elif kind == "UPDATE":
+                    from tkinter import messagebox
+                    update_info["busy"] = False
+                    if it[2][0] == "ok":
+                        emit("SYS", f"Updated to version {it[2][1]} - restarting")
+                        messagebox.showinfo("Update", f"Updated to version {it[2][1]}. The hub restarts now.")
+                        restart_hub(root)
+                    else:
+                        emit("SYS", f"Update failed: {it[2][1]}")
+                        messagebox.showerror("Update failed", it[2][1] + "\n\nThe old version is still in place.")
                 else:
                     history.append(it)
                     del history[:-5000]
@@ -1307,6 +1351,14 @@ def run_gui(hub: "Hub", cfg: dict):
                     box.see("end")
         except queue.Empty:
             pass
+        lat = update_info["latest"]
+        if (lat and lat["version"]) != upd_shown["v"]:
+            upd_shown["v"] = lat and lat["version"]
+            if lat:
+                upd_b.config(text=f"\u2b06 Update {lat['version']}", state="normal")
+                upd_b.pack(side="right", padx=2)
+            else:
+                upd_b.pack_forget()
         update_toggles()
         txt = hub.status_text()
         if status_bar.cget("text") != txt:
@@ -1353,6 +1405,8 @@ def run_gui(hub: "Hub", cfg: dict):
                 emit("SYS", f"Hub stopped: {e!r}")
 
     threading.Thread(target=hub_thread, daemon=True).start()
+    if cfg.get("check_updates", True):
+        threading.Thread(target=update_loop, daemon=True).start()
     poll()
     do_scan_later = lambda: do_scan()
     root.after(800, do_scan_later)          # list nodes nearby right away
@@ -1453,10 +1507,165 @@ class SerialLink:
                 pass
 
 
+# ---- update check and one-click update ----------------------------------------------------------------
+# Looks at the latest GitHub release of the hub. "Install" downloads that release (zip), replaces the program
+# files in the hub's folder (hub_config.json is kept), installs changed requirements and restarts the hub.
+# A git checkout is never touched (update it with git pull).
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+update_info = {"latest": None, "checked": None, "error": None, "busy": False}   # shared with the GUI
+
+
+def parse_version(text):
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(text).strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def check_update():
+    """Ask GitHub for the latest release. Returns {"version", "notes", "zip", "url"} if it is newer than this
+    hub, else None. Raises on network errors."""
+    import urllib.request
+    req = urllib.request.Request(RELEASE_API, headers={"User-Agent": f"MeshComHub/{__version__}",
+                                                       "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    latest, mine = parse_version(data.get("tag_name", "")), parse_version(__version__)
+    if latest is None or mine is None or latest <= mine:
+        return None
+    return {"version": ".".join(map(str, latest)), "notes": (data.get("body") or "").strip(),
+            "zip": data.get("zipball_url"), "url": data.get("html_url") or RELEASES_URL}
+
+
+def run_update_check():
+    """Check once and store the result in update_info (never raises)."""
+    try:
+        update_info["latest"] = check_update()
+        update_info["error"] = None
+    except Exception as e:
+        update_info["error"] = str(e)
+    update_info["checked"] = time.time()
+
+
+def update_loop():
+    while True:
+        run_update_check()
+        time.sleep(UPDATE_CHECK_EVERY)
+
+
+def can_self_update():
+    """None if the hub may replace its own files, else the reason why not."""
+    if os.path.exists(os.path.join(APP_DIR, ".git")):
+        return "This hub runs from a git checkout - update it with 'git pull'."
+    if not os.access(APP_DIR, os.W_OK):
+        return f"No write access to {APP_DIR}."
+    return None
+
+
+def install_update(info, log):
+    """Download the release and replace the program files. Returns the new version; raises on any problem
+    (the old files are restored if copying fails half way)."""
+    import shutil
+    import tempfile
+    import urllib.request
+    import zipfile
+    why = can_self_update()
+    if why:
+        raise RuntimeError(why)
+    tmp = tempfile.mkdtemp(prefix="meshcomhub-update-")
+    try:
+        log(f"Downloading version {info['version']} ...")
+        req = urllib.request.Request(info["zip"], headers={"User-Agent": f"MeshComHub/{__version__}"})
+        zpath = os.path.join(tmp, "release.zip")
+        with urllib.request.urlopen(req, timeout=30) as r, open(zpath, "wb") as f:
+            total = 0
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 50 * 1024 * 1024:
+                    raise RuntimeError("Download is unexpectedly large - aborted.")
+                f.write(chunk)
+        src = os.path.join(tmp, "src")
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(src)               # zipfile drops absolute paths and ".." parts
+        tops = [d for d in os.listdir(src) if os.path.isdir(os.path.join(src, d))]
+        root = os.path.join(src, tops[0]) if len(tops) == 1 else src
+        new_hub = os.path.join(root, "hub.py")
+        if not os.path.isfile(new_hub):
+            raise RuntimeError("The download does not contain hub.py.")
+        import py_compile
+        py_compile.compile(new_hub, cfile=os.path.join(tmp, "check.pyc"), doraise=True)
+        m = re.search(r'^__version__\s*=\s*"([^"]+)"', open(new_hub, encoding="utf-8").read(), re.M)
+        if not m or parse_version(m.group(1)) != parse_version(info["version"]):
+            raise RuntimeError("The downloaded hub.py does not match the release version.")
+
+        keep = {"hub_config.json", ".git", "__pycache__", ".update_backup"}
+        files = []
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in keep]
+            rel = os.path.relpath(dp, root)
+            for fn in fns:
+                r = os.path.normpath(os.path.join(rel, fn))
+                if fn not in keep and not fn.endswith(".pyc"):
+                    files.append(r)
+        files.sort(key=lambda r: r == "hub.py")           # hub.py last
+        req_old = os.path.join(APP_DIR, "requirements.txt")
+        old_req = open(req_old, encoding="utf-8").read() if os.path.isfile(req_old) else ""
+        backup = os.path.join(tmp, "backup")
+        done = []
+        try:
+            for r in files:
+                dst = os.path.join(APP_DIR, r)
+                if os.path.isfile(dst):
+                    os.makedirs(os.path.dirname(os.path.join(backup, r)), exist_ok=True)
+                    shutil.copy2(dst, os.path.join(backup, r))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(os.path.join(root, r), dst)
+                done.append(r)
+        except Exception:
+            for r in done:                                  # put the old state back
+                b = os.path.join(backup, r)
+                if os.path.isfile(b):
+                    shutil.copy2(b, os.path.join(APP_DIR, r))
+            raise
+        log(f"{len(files)} files updated.")
+        new_req = open(req_old, encoding="utf-8").read() if os.path.isfile(req_old) else ""
+        if new_req != old_req:
+            log("Installing changed requirements ...")
+            cmd = [sys.executable, "-m", "pip", "install", "-r", req_old]
+            if sys.executable.lower().endswith("pythonw.exe"):
+                cmd[0] = sys.executable[:-len("pythonw.exe")] + "python.exe"
+            import subprocess
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode != 0:
+                log("pip install failed - run it by hand: pip install -r requirements.txt\n" + res.stderr[-400:])
+        return info["version"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def restart_hub(root):
+    """Start a fresh hub (same arguments) after this one has released its ports, then quit."""
+    import subprocess
+    args = [sys.executable, os.path.join(APP_DIR, "hub.py")] + sys.argv[1:]
+    code = "import subprocess,sys,time;time.sleep(3);subprocess.Popen(sys.argv[1:])"
+    kw = {"cwd": APP_DIR}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000008 | 0x00000200       # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([sys.executable, "-c", code] + args, **kw)
+    try:
+        root.destroy()
+    finally:
+        os._exit(0)
+
+
 _about_win = None
 
 
-def open_about_window(root):
+def open_about_window(root, on_update=None):
     """Open (or raise) the About window: version, download, links and the coffee donation."""
     global _about_win
     import tkinter as tk
@@ -1488,6 +1697,28 @@ def open_about_window(root):
     label("BLE ↔ ext-UDP bridge for MeshcomWebDesk", ("Segoe UI", 10), fg="#555555")
     label(f"Version {__version__}", ("Segoe UI", 11, "bold"), pady=(8, 0))
     label(f"Build {BUILD_DATE}", ("Segoe UI", 9), fg="#777777")
+    upd_lbl = tk.Label(body, font=("Segoe UI", 9), wraplength=wrap, bg=str(win.cget("bg")))
+    upd_lbl.pack(pady=(4, 0))
+    upd_btn = ttk.Button(body, text="Install update", command=lambda: on_update and on_update())
+
+    def refresh_upd():
+        if not win.winfo_exists():
+            return
+        lat = update_info["latest"]
+        if lat:
+            upd_lbl.config(text=f"Version {lat['version']} is available", fg="#2e7d32",
+                           font=("Segoe UI", 9, "bold"))
+            if not upd_btn.winfo_ismapped() and on_update:
+                upd_btn.pack(pady=(4, 0), after=upd_lbl)
+        elif update_info["checked"] is None:
+            upd_lbl.config(text="Checking for updates ...", fg="#777777")
+        elif update_info["error"]:
+            upd_lbl.config(text="Update check failed (no internet?)", fg="#b36b00")
+        else:
+            upd_lbl.config(text="You have the latest version", fg="#777777")
+        win.after(1000, refresh_upd)
+
+    refresh_upd()
     ttk.Separator(body).pack(fill="x", pady=10)
     label("Connects a MeshCom node over Bluetooth LE and presents it to MeshcomWebDesk "
           "as a node with the ext-UDP interface and the NET console.", ("Segoe UI", 10))
