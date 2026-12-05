@@ -110,6 +110,10 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Get-ChildItem $src.FullName -Force | Where-Object { $_.Name -notin @("hub_config.json", ".git") } |
         Copy-Item -Destination $InstallDir -Recurse -Force
+    # remember the channel: a hub installed from the dev branch is offered dev updates, anything else releases
+    $state = Join-Path $InstallDir ".update_state.json"
+    if ($Branch -eq "dev") { Set-Content -Path $state -Value '{"channel": "dev"}' -Encoding ASCII }
+    elseif (Test-Path $state) { Remove-Item $state -ErrorAction SilentlyContinue }
     $cfg = Join-Path $InstallDir "hub_config.json"
     if (-not (Test-Path $cfg)) {
         $ex = Join-Path $InstallDir "hub_config.example.json"

@@ -1311,11 +1311,11 @@ def run_gui(hub: "Hub", cfg: dict):
         from tkinter import messagebox
         why = can_self_update()
         if why:
-            messagebox.showinfo("Update", f"Version {lat['version']} is available.\n\n{why}\n\n{lat['url']}")
+            messagebox.showinfo("Update", f"Version {lat['label']} is available.\n\n{why}\n\n{lat['url']}")
             return
         notes = lat["notes"][:700] + ("..." if len(lat["notes"]) > 700 else "")
         if not messagebox.askyesno(
-                "Update", f"Install version {lat['version']} now? (you have {__version__})\n\n{notes}\n\n"
+                "Update", f"Install version {lat['label']} now? (you have {__version__})\n\n{notes}\n\n"
                 "The hub restarts; the Bluetooth connection drops and reconnects by itself.\n"
                 "Your settings (hub_config.json) are kept."):
             return
@@ -1401,10 +1401,10 @@ def run_gui(hub: "Hub", cfg: dict):
         except queue.Empty:
             pass
         lat = update_info["latest"]
-        if (lat and lat["version"]) != upd_shown["v"]:
-            upd_shown["v"] = lat and lat["version"]
+        if (lat and lat["label"]) != upd_shown["v"]:
+            upd_shown["v"] = lat and lat["label"]
             if lat:
-                upd_b.config(text=f"\u2b06 Update {lat['version']}", state="normal")
+                upd_b.config(text=f"\u2b06 Update {lat['label']}", state="normal")
                 upd_b.pack(side="right", padx=2)
             else:
                 upd_b.pack_forget()
@@ -1454,6 +1454,7 @@ def run_gui(hub: "Hub", cfg: dict):
                 emit("SYS", f"Hub stopped: {e!r}")
 
     threading.Thread(target=hub_thread, daemon=True).start()
+    update_info["cfg"] = cfg
     if cfg.get("check_updates", True):
         threading.Thread(target=update_loop, daemon=True).start()
     poll()
@@ -1557,11 +1558,70 @@ class SerialLink:
 
 
 # ---- update check and one-click update ----------------------------------------------------------------
-# Looks at the latest GitHub release of the hub. "Install" downloads that release (zip), replaces the program
+# Looks at the latest GitHub release of the hub (channel "stable") or, for a hub that comes from the dev
+# branch, at the newest commit of dev (channel "dev"). "Install" downloads it (zip), replaces the program
 # files in the hub's folder (hub_config.json is kept), installs changed requirements and restarts the hub.
 # A git checkout is never touched (update it with git pull).
+# The channel is "dev" if hub_config.json says update_channel "dev", the folder is a git checkout on the
+# dev branch, or the installer / updater left a marker (.update_state.json) for dev.
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-update_info = {"latest": None, "checked": None, "error": None, "busy": False}   # shared with the GUI
+STATE_FILE = os.path.join(APP_DIR, ".update_state.json")
+DEV_API = "https://api.github.com/repos/DH1FR/MeshComUDPBluetoothHub"
+DEV_RAW = "https://raw.githubusercontent.com/DH1FR/MeshComUDPBluetoothHub/dev/hub.py"
+update_info = {"latest": None, "checked": None, "error": None, "busy": False, "checking": False,
+               "channel": None, "cfg": {}}   # shared with the GUI
+
+
+def read_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(**kw):
+    st = read_state()
+    st.update(kw)
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+    except OSError:
+        pass
+
+
+def git_head():
+    """(branch, commit) of a git checkout, (None, None) otherwise."""
+    if not os.path.exists(os.path.join(APP_DIR, ".git")):
+        return None, None
+    import subprocess
+
+    def git(*a):
+        r = subprocess.run(["git", "-C", APP_DIR] + list(a), capture_output=True, text=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r.stdout.strip() if r.returncode == 0 else None
+    try:
+        return git("rev-parse", "--abbrev-ref", "HEAD"), git("rev-parse", "HEAD")
+    except Exception:
+        return None, None
+
+
+def update_channel(cfg=None) -> str:
+    ch = (cfg or {}).get("update_channel")
+    if ch in ("stable", "dev"):
+        return ch
+    if git_head()[0] == "dev" or read_state().get("channel") == "dev":
+        return "dev"
+    return "stable"
+
+
+def http_get(url: str) -> bytes:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": f"MeshComHub/{__version__}",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read()
 
 
 def parse_version(text):
@@ -1569,29 +1629,63 @@ def parse_version(text):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def check_update():
-    """Ask GitHub for the latest release. Returns {"version", "notes", "zip", "url"} if it is newer than this
-    hub, else None. Raises on network errors."""
-    import urllib.request
-    req = urllib.request.Request(RELEASE_API, headers={"User-Agent": f"MeshComHub/{__version__}",
-                                                       "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        data = json.loads(r.read().decode("utf-8"))
+def check_update(channel="stable"):
+    """Ask GitHub for something newer than this hub. Returns {"version", "label", "notes", "zip", "url",
+    "channel", "sha"} or None. Raises on network errors."""
+    if channel == "dev":
+        return check_dev()
+    data = json.loads(http_get(RELEASE_API).decode("utf-8"))
     latest, mine = parse_version(data.get("tag_name", "")), parse_version(__version__)
     if latest is None or mine is None or latest <= mine:
         return None
-    return {"version": ".".join(map(str, latest)), "notes": (data.get("body") or "").strip(),
-            "zip": data.get("zipball_url"), "url": data.get("html_url") or RELEASES_URL}
+    ver = ".".join(map(str, latest))
+    return {"version": ver, "label": ver, "notes": (data.get("body") or "").strip(),
+            "zip": data.get("zipball_url"), "url": data.get("html_url") or RELEASES_URL,
+            "channel": "stable", "sha": None}
+
+
+def check_dev():
+    """Newest commit of the dev branch, if it is ahead of this hub (higher version, or - when the commit of
+    this hub is known - GitHub says dev is ahead of it)."""
+    import urllib.error
+    head = json.loads(http_get(f"{DEV_API}/commits/dev").decode("utf-8"))
+    sha = head["sha"]
+    m = re.search(r'^__version__\s*=\s*"([^"]+)"', http_get(DEV_RAW).decode("utf-8", "replace"), re.M)
+    rver, mine = (parse_version(m.group(1)) if m else None), parse_version(__version__)
+    local = git_head()[1] or read_state().get("sha")
+    newer = bool(rver and mine and rver > mine)
+    if not newer and local and local != sha:
+        try:
+            cmp = json.loads(http_get(f"{DEV_API}/compare/{local}...{sha}").decode("utf-8"))
+            newer = cmp.get("status") == "ahead"
+        except urllib.error.HTTPError:        # 404: the local commit is not on GitHub (unpushed work)
+            newer = False
+    if not newer:
+        return None
+    ver = ".".join(map(str, rver)) if rver else __version__
+    return {"version": ver, "label": f"{ver} (dev {sha[:7]})", "channel": "dev", "sha": sha,
+            "notes": (head.get("commit", {}).get("message") or "").strip(),
+            "zip": f"{DEV_API}/zipball/{sha}", "url": GITHUB_URL + "/tree/dev"}
 
 
 def run_update_check():
     """Check once and store the result in update_info (never raises)."""
+    update_info["checking"] = True
     try:
-        update_info["latest"] = check_update()
+        update_info["channel"] = ch = update_channel(update_info["cfg"])
+        update_info["latest"] = check_update(ch)
         update_info["error"] = None
     except Exception as e:
         update_info["error"] = str(e)
     update_info["checked"] = time.time()
+    update_info["checking"] = False
+
+
+def check_update_now():
+    """Manual check (About window); does nothing while a check is running."""
+    if not update_info["checking"]:
+        update_info["checking"] = True        # set here so the window shows it at once
+        threading.Thread(target=run_update_check, daemon=True).start()
 
 
 def update_loop():
@@ -1645,10 +1739,11 @@ def install_update(info, log):
         import py_compile
         py_compile.compile(new_hub, cfile=os.path.join(tmp, "check.pyc"), doraise=True)
         m = re.search(r'^__version__\s*=\s*"([^"]+)"', open(new_hub, encoding="utf-8").read(), re.M)
-        if not m or parse_version(m.group(1)) != parse_version(info["version"]):
+        if not m or (parse_version(m.group(1)) != parse_version(info["version"]) if info.get("channel") != "dev"
+                     else parse_version(m.group(1)) is None):
             raise RuntimeError("The downloaded hub.py does not match the release version.")
 
-        keep = {"hub_config.json", ".git", "__pycache__", ".update_backup"}
+        keep = {"hub_config.json", ".git", "__pycache__", ".update_backup", ".update_state.json"}
         files = []
         for dp, dns, fns in os.walk(root):
             dns[:] = [d for d in dns if d not in keep]
@@ -1677,6 +1772,7 @@ def install_update(info, log):
                 if os.path.isfile(b):
                     shutil.copy2(b, os.path.join(APP_DIR, r))
             raise
+        write_state(channel=info.get("channel", "stable"), sha=info.get("sha"))
         log(f"{len(files)} files updated.")
         new_req = open(req_old, encoding="utf-8").read() if os.path.isfile(req_old) else ""
         if new_req != old_req:
@@ -1744,29 +1840,42 @@ def open_about_window(root, on_update=None):
 
     label("MeshCom UDP Bluetooth Hub", ("Segoe UI", 15, "bold"))
     label("BLE ↔ ext-UDP bridge for MeshcomWebDesk", ("Segoe UI", 10), fg="#555555")
-    label(f"Version {__version__}", ("Segoe UI", 11, "bold"), pady=(8, 0))
+    chan = update_info["channel"] or update_channel(update_info["cfg"])
+    label(f"Version {__version__}" + (" (dev build)" if chan == "dev" else ""), ("Segoe UI", 11, "bold"),
+          pady=(8, 0))
     label(f"Build {BUILD_DATE}", ("Segoe UI", 9), fg="#777777")
     upd_lbl = tk.Label(body, font=("Segoe UI", 9), wraplength=wrap, bg=str(win.cget("bg")))
     upd_lbl.pack(pady=(4, 0))
     upd_btn = ttk.Button(body, text="Install update", command=lambda: on_update and on_update())
+    chk_btn = ttk.Button(body, text="Check for updates", command=check_update_now)
 
     def refresh_upd():
         if not win.winfo_exists():
             return
         lat = update_info["latest"]
-        if lat:
-            upd_lbl.config(text=f"Version {lat['version']} is available", fg="#2e7d32",
+        busy = update_info["checking"]
+        chk_btn.state(["disabled"] if busy else ["!disabled"])
+        when = "" if update_info["checked"] is None else time.strftime(" (checked %H:%M)",
+                                                                       time.localtime(update_info["checked"]))
+        if busy:
+            upd_lbl.config(text="Checking for updates ...", fg="#777777", font=("Segoe UI", 9))
+        elif update_info["error"] and not lat:
+            upd_lbl.config(text="Update check failed (no internet?)", fg="#b36b00", font=("Segoe UI", 9))
+        elif lat:
+            upd_lbl.config(text=f"Version {lat['label']} is available", fg="#2e7d32",
                            font=("Segoe UI", 9, "bold"))
-            if not upd_btn.winfo_ismapped() and on_update:
-                upd_btn.pack(pady=(4, 0), after=upd_lbl)
         elif update_info["checked"] is None:
-            upd_lbl.config(text="Checking for updates ...", fg="#777777")
-        elif update_info["error"]:
-            upd_lbl.config(text="Update check failed (no internet?)", fg="#b36b00")
+            upd_lbl.config(text="Not checked yet", fg="#777777", font=("Segoe UI", 9))
         else:
-            upd_lbl.config(text="You have the latest version", fg="#777777")
-        win.after(1000, refresh_upd)
+            upd_lbl.config(text="You have the latest version" + when, fg="#777777", font=("Segoe UI", 9))
+        if lat and on_update:
+            if not upd_btn.winfo_ismapped():
+                upd_btn.pack(pady=(4, 0), after=upd_lbl)
+        elif upd_btn.winfo_ismapped():
+            upd_btn.pack_forget()
+        win.after(500, refresh_upd)
 
+    chk_btn.pack(pady=(4, 0))
     refresh_upd()
     ttk.Separator(body).pack(fill="x", pady=10)
     label("Connects a MeshCom node over Bluetooth LE and presents it to MeshcomWebDesk "
