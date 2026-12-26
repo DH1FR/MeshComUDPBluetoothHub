@@ -1944,7 +1944,18 @@ SERIAL_COLOUR_RULES = (
 )
 
 
+# structured log lines of firmware 4.41 and newer: "~1 <uptime> <number> <E|W|I|D> <area>.<event> name=value ..."
+SERIAL_LOG_LINE = re.compile(r"^\s*~1 [\d.]+ \d+ ([EWID]) ([a-z0-9_]+)\.([a-z0-9_]*)")
+SERIAL_AREA_COLOURS = {"rx": "rx", "tx": "tx", "gps": "pos", "pos": "pos", "nbr": "mh", "hey": "mh"}
+
+
 def serial_tag(text: str):
+    m = SERIAL_LOG_LINE.match(text)
+    if m:  # level and event decide; words inside a quoted message text must not colour the line
+        level, area, event = m.groups()
+        if level != "I":
+            return {"E": "err", "W": "warn", "D": "dbg"}[level]
+        return SERIAL_AREA_COLOURS.get(area) or (event if event in ("rx", "tx") else None)
     for tag, rx in SERIAL_COLOUR_RULES:
         if rx.search(text):
             return tag
