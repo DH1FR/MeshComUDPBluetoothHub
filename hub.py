@@ -30,7 +30,7 @@ import time
 
 from bleak import BleakClient, BleakScanner
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 BUILD_DATE = "2026-12-27"
 GITHUB_URL = "https://github.com/DH1FR/MeshComUDPBluetoothHub"
 RELEASES_URL = GITHUB_URL + "/releases/latest"
